@@ -66,6 +66,9 @@ public sealed class Settings
     public string ApiKey { get; set; } = NewKey();
     public int HourlyQuota { get; set; } = 10;
     public bool SearchEnabled { get; set; }
+    // Qingyan web: deep thinking (chat_mode zero) is slower; conversation reuse sends only the new turns.
+    public bool QingyanThinking { get; set; }
+    public bool QingyanReuseConversation { get; set; }
     public string ProxyUrl { get; set; } = "";
     public List<Account> Accounts { get; set; } = [];
     // True after the user starts the service, false after the user stops it; quitting and shutdown leave it as is.

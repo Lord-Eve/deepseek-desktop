@@ -13,8 +13,47 @@ public sealed class QingyanTools
     private readonly Dictionary<string, JsonElement> tools = new(StringComparer.Ordinal);
     private string choice = "auto", forcedName = "";
     private bool parallel = true;
+    // Per message: role, canonical form for continuation keys, and the tagged transcript segment.
+    private readonly List<(string Role, string Canonical, string Segment)> entries = [];
     public bool Enabled => tools.Count > 0 && choice != "none";
     public string Prompt { get; private set; } = "";
+    public int Count => entries.Count;
+    public string Role(int index) => entries[index].Role;
+
+    // Identifies "this tool catalog plus the first count messages", so a later request extending
+    // the same history can continue the upstream conversation instead of resending everything.
+    public string Key(int count) => Hash(entries.Take(count).Select(e => e.Canonical));
+    public string ReplyKey(string reply, IReadOnlyList<QingyanToolCall> calls) =>
+        Hash(entries.Select(e => e.Canonical).Append(Canonical("assistant", calls.Count > 0 ? "" : reply, string.Concat(calls.Select(c => CallText(c.Name, c.Arguments))))));
+
+    // Only the messages after a continued conversation's last assistant reply.
+    public string Continuation(int from)
+    {
+        if (from == entries.Count - 1 && entries[from].Role == "user" && !Enabled) return entries[from].Segment[(entries[from].Segment.IndexOf('\n') + 1)..].TrimEnd('\n');
+        var prompt = new StringBuilder();
+        for (int i = from; i < entries.Count; i++) prompt.Append(entries[i].Segment);
+        if (Enabled) prompt.Append("继续沿用本会话前面约定的工具调用协议与工具目录：需要工具就只输出完整调用块；不需要工具时直接回答用户。\n[assistant]\n");
+        return prompt.ToString();
+    }
+
+    // A reply that cannot become a tool block may be streamed before it is complete.
+    public bool StreamsAsText(string replySoFar)
+    {
+        if (!Enabled) return true;
+        if (choice == "required") return false;
+        string start = replySoFar.TrimStart();
+        return start.Length > 0 && !Open.StartsWith(start.Length > Open.Length ? start[..Open.Length] : start, StringComparison.Ordinal);
+    }
+
+    private string Hash(IEnumerable<string> canonical)
+    {
+        var builder = new StringBuilder(choice).Append('\u0002').Append(forcedName).Append('\u0002').Append(parallel);
+        foreach (var tool in tools) builder.Append('\u0002').Append(tool.Key).Append('\u0001').Append(tool.Value.GetRawText());
+        foreach (var item in canonical) builder.Append('\u0003').Append(item);
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(builder.ToString())));
+    }
+    private static string Canonical(string role, string text, string calls) => role + "\u0001" + text.Trim() + "\u0001" + calls;
+    private static string CallText(string name, string arguments) => "[call:" + name + "]" + arguments + "[/call]\n";
 
     public static QingyanTools Prepare(JsonElement input)
     {
@@ -36,8 +75,10 @@ public sealed class QingyanTools
             if (name == "tool")
             {
                 if (!message.TryGetProperty("tool_call_id", out var callId) || callId.ValueKind != JsonValueKind.String || !pending.Remove(callId.GetString()!)) throw new ArgumentException("工具结果的 tool_call_id 未对应尚待返回的调用，或结果重复。");
-                string id = callId.GetString()!;
-                transcript.Append("[TOOL_RESULT for ").Append(id).Append("] (").Append(calls[id]).Append(")\n").Append(Content(message, false)).Append("\n\n");
+                string id = callId.GetString()!, result = Content(message, false);
+                string segment = "[TOOL_RESULT for " + id + "] (" + calls[id] + ")\n" + result + "\n\n";
+                transcript.Append(segment);
+                plan.entries.Add(("tool", "tool\u0001" + id + "\u0001" + result.Trim(), segment));
                 continue;
             }
             if (pending.Count > 0) throw new ArgumentException("继续对话前，请先提供上一轮全部工具调用的结果。");
@@ -45,8 +86,10 @@ public sealed class QingyanTools
             bool hasCalls = message.TryGetProperty("tool_calls", out var history) && history.ValueKind != JsonValueKind.Null;
             if (hasCalls && name != "assistant") throw new ArgumentException("只有 assistant 消息可以包含 tool_calls。");
             string text = Content(message, name == "assistant" && hasCalls);
+            int start = transcript.Length;
             if (messages.GetArrayLength() > 1 || hasCalls) transcript.Append('[').Append(name).Append("]\n");
             transcript.Append(text);
+            var rendered = new StringBuilder();
             if (hasCalls)
             {
                 if (history.ValueKind != JsonValueKind.Array || history.GetArrayLength() is < 1 or > 16) throw new ArgumentException("历史 tool_calls 必须为 1–16 个调用。");
@@ -59,11 +102,13 @@ public sealed class QingyanTools
                     using var parsed = JsonDocument.Parse(arguments.GetString()!);
                     if (parsed.RootElement.ValueKind != JsonValueKind.Object) throw new ArgumentException("历史工具参数必须是 JSON 对象。");
                     pending.Add(id);
-                    transcript.Append("[call:").Append(tool).Append(']').Append(JsonSerializer.Serialize(parsed.RootElement)).Append("[/call]\n");
+                    rendered.Append(CallText(tool, JsonSerializer.Serialize(parsed.RootElement)));
                 }
-                transcript.Append(Close);
+                transcript.Append(rendered).Append(Close);
             }
             if (messages.GetArrayLength() > 1 || hasCalls) transcript.Append("\n\n");
+            string body = messages.GetArrayLength() > 1 || hasCalls ? transcript.ToString(start, transcript.Length - start) : "[" + name + "]\n" + text + "\n\n";
+            plan.entries.Add((name, Canonical(name, hasCalls ? "" : text, rendered.ToString()), body));
         }
         if (pending.Count > 0) throw new ArgumentException("历史工具调用缺少执行结果。");
         if (string.IsNullOrWhiteSpace(transcript.ToString())) throw new ArgumentException("消息内容不能为空。");

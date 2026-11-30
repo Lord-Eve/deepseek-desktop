@@ -63,6 +63,7 @@ using (var response = await Chat("""{"model":"qingyan-default","stream":true,"me
     Check(content.ToString() == "你好，世界🐳！" && stopped && thought, "Streaming snapshots must not duplicate text or lose reasoning deltas.");
     Check(upstream.LastPrompt.Contains("[system]\n只用中文") && upstream.LastPrompt.Contains("[assistant]\n好的") && upstream.LastPrompt.Contains("我说了什么"), "Multi-turn text must carry all roles and history into the web prompt.");
 }
+await Until(() => upstream.Deletes == 2);
 Check(upstream.Refreshes == 1 && upstream.Deletes == 2, "Reuse cached access tokens and delete each temporary conversation.");
 using (var response = await Chat("""{"model":"qingyan-default","messages":[{"role":"user","content":"你好"}]}"""))
 {
@@ -133,13 +134,66 @@ await using (var occupied = new QingyanGateway(occupiedSettings, handler: occupi
     finally { occupiedPort.Stop(); }
     Check(rejected && occupiedUpstream.Refreshes == 0, "An occupied local port must fail before transmitting credentials.");
 }
+async Task<(QingyanGateway Gateway, HttpClient Client)> Open(Settings value, FakeUpstream fake)
+{
+    var opened = new QingyanGateway(value, handler: fake);
+    await opened.StartAsync();
+    var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { BaseAddress = new Uri(value.BaseUrl + "/"), Timeout = TimeSpan.FromSeconds(20) };
+    client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", value.ApiKey);
+    return (opened, client);
+}
+Task<HttpResponseMessage> Post(HttpClient client, string json) => client.PostAsync("chat/completions", new StringContent(json, Encoding.UTF8, "application/json"));
+async Task Until(Func<bool> condition) { for (int i = 0; i < 50 && !condition(); i++) await Task.Delay(100); }
+
+// Two accounts answer in parallel; one account still answers one request at a time.
+foreach (int accounts in new[] { 2, 1 })
+{
+    var parallelSettings = SettingsFor();
+    if (accounts == 2) parallelSettings.Accounts.Add(new Account { Name = "第二个模拟账号", Provider = Providers.Qingyan, RefreshToken = "fixture-refresh-only-0123456789-second" });
+    var slow = new FakeUpstream { Mode = "slow" };
+    var (opened, client) = await Open(parallelSettings, slow);
+    await using (opened) using (client)
+    {
+        var watch = Stopwatch.StartNew();
+        var replies = await Task.WhenAll(Post(client, requestBody), Post(client, requestBody));
+        Check(replies.All(r => r.IsSuccessStatusCode), "Concurrent requests must both succeed.");
+        Check(accounts == 2 ? slow.MaxActive == 2 && watch.Elapsed < TimeSpan.FromSeconds(1.9) : slow.MaxActive == 1, accounts == 2 ? "Separate accounts must answer concurrently." : "One account must never receive overlapping chats.");
+        foreach (var reply in replies) reply.Dispose();
+    }
+}
+// Conversation cleanup must not hold back the reply.
+var cleanupUpstream = new FakeUpstream { Mode = "slow-delete" };
+var (cleanupGateway, cleanupClient) = await Open(SettingsFor(), cleanupUpstream);
+await using (cleanupGateway) using (cleanupClient)
+{
+    var watch = Stopwatch.StartNew();
+    using var response = await Post(cleanupClient, requestBody);
+    Check(response.IsSuccessStatusCode && watch.Elapsed < TimeSpan.FromSeconds(2), "Deleting the temporary web conversation must happen after the reply is returned.");
+}
+// Conversation reuse: an extended history continues the kept conversation and sends only new turns.
+var reuseSettings = SettingsFor(); reuseSettings.QingyanReuseConversation = true;
+var reuseUpstream = new FakeUpstream();
+var (reuseGateway, reuseClient) = await Open(reuseSettings, reuseUpstream);
+await using (reuseGateway) using (reuseClient)
+{
+    using (var first = await Post(reuseClient, """{"model":"qingyan-default","messages":[{"role":"system","content":"只用中文"},{"role":"user","content":"记住鲸鱼"}]}""")) Check(first.IsSuccessStatusCode && reuseUpstream.LastConversation == "", "The first turn must open a new conversation.");
+    using (var second = await Post(reuseClient, """{"model":"qingyan-default","messages":[{"role":"system","content":"只用中文"},{"role":"user","content":"记住鲸鱼"},{"role":"assistant","content":"你好，世界🐳！"},{"role":"user","content":"我说了什么"}]}"""))
+        Check(second.IsSuccessStatusCode && reuseUpstream.LastConversation == "fixture-conversation" && reuseUpstream.LastPrompt == "我说了什么", "A request extending the kept history must continue it with only the new message.");
+    Check(reuseUpstream.Deletes == 0, "Kept conversations must not be deleted while they can still be continued.");
+    using (var changed = await Post(reuseClient, """{"model":"qingyan-default","messages":[{"role":"system","content":"换一个人设"},{"role":"user","content":"记住鲸鱼"},{"role":"assistant","content":"你好，世界🐳！"},{"role":"user","content":"我说了什么"}]}"""))
+        Check(changed.IsSuccessStatusCode && reuseUpstream.LastConversation == "" && reuseUpstream.LastPrompt.Contains("[system]\n换一个人设"), "A changed history must start a new conversation with the full transcript.");
+    reuseUpstream.Mode = "reject-continue";
+    using (var retried = await Post(reuseClient, """{"model":"qingyan-default","messages":[{"role":"system","content":"只用中文"},{"role":"user","content":"记住鲸鱼"},{"role":"assistant","content":"你好，世界🐳！"},{"role":"user","content":"我说了什么"},{"role":"assistant","content":"你好，世界🐳！"},{"role":"user","content":"再说一遍"}]}"""))
+        Check(retried.IsSuccessStatusCode && reuseUpstream.LastConversation == "" && reuseUpstream.LastPrompt.Contains("[user]\n再说一遍") && reuseUpstream.LastPrompt.Contains("[system]\n只用中文"), "A rejected continuation must fall back to a new conversation with the full history.");
+}
+Check(reuseUpstream.Deletes >= 3, "Stopping must delete conversations that were kept for reuse.");
 await ToolBridgeChecks.RunAsync(Check);
 Console.WriteLine($"PASS: {checks} Qingyan gateway and mock upstream checks (no real accounts)");
 
 sealed class FakeUpstream : HttpMessageHandler
 {
-    public int Refreshes, Chats, Deletes;
-    public string Mode = "normal", LastPrompt = "";
+    public int Refreshes, Chats, Deletes, Active, MaxActive;
+    public string Mode = "normal", LastPrompt = "", LastConversation = "";
     public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation)
     {
@@ -148,8 +202,8 @@ sealed class FakeUpstream : HttpMessageHandler
         string path = request.RequestUri.AbsolutePath;
         if (path.EndsWith("/refresh"))
         {
-            Refreshes++;
-            if (request.Headers.Authorization?.Parameter != "fixture-refresh-only-0123456789") throw new Exception("Refresh must use the account refresh token.");
+            Interlocked.Increment(ref Refreshes);
+            if (request.Headers.Authorization?.Parameter?.StartsWith("fixture-refresh-only-0123456789") != true) throw new Exception("Refresh must use the account refresh token.");
             return Json(Mode == "invalid-refresh" ? """{"status":40102,"message":"unauthorized"}""" : """{"code":0,"result":{"access_token":"fixture-access-only","refresh_token":"fixture-rotated-refresh-0123456789"}}""");
         }
         if (request.Headers.Authorization?.Parameter != "fixture-access-only") throw new Exception("Chat and cleanup must use an access token, not the refresh token.");
@@ -157,10 +211,20 @@ sealed class FakeUpstream : HttpMessageHandler
         if (path.EndsWith("/delete"))
         {
             if (!body.RootElement.TryGetProperty("assistant_id", out _) || !body.RootElement.TryGetProperty("conversation_id", out _)) throw new Exception("Cleanup requires both IDs.");
-            Deletes++; return Json("{\"code\":0}");
+            if (Mode == "slow-delete") await Task.Delay(3000, cancellation);
+            Interlocked.Increment(ref Deletes); return Json("{\"code\":0}");
         }
-        Chats++; Entered.TrySetResult();
+        Interlocked.Increment(ref Chats); Entered.TrySetResult();
+        LastConversation = body.RootElement.GetProperty("conversation_id").GetString()!;
+        if (Mode == "reject-continue" && LastConversation.Length > 0) return Json("""{"status":10001,"message":"conversation not found"}""");
         if (Mode == "wait") await Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
+        if (Mode == "slow")
+        {
+            int now = Interlocked.Increment(ref Active);
+            lock (this) MaxActive = Math.Max(MaxActive, now);
+            await Task.Delay(1000, cancellation);
+            Interlocked.Decrement(ref Active);
+        }
         if (Mode == "rate") return new(HttpStatusCode.TooManyRequests) { Content = new StringContent("upstream detail must stay private") };
         if (Mode == "auth") return new(HttpStatusCode.Unauthorized) { Content = new StringContent("fixture-access-only") };
         var content = body.RootElement.GetProperty("messages")[0].GetProperty("content");

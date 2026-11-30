@@ -143,6 +143,7 @@ public partial class MainWindow : Window
         StartupHint.Text = buddy ? "启动只刷新授权和读取模型目录，不发送对话。积分、限免和模型权限以官方账号及实际调用为准；工具由客户端执行。" : grok ? "Grok 使用 OAuth 授权及官方 CLI 通道；启动不发送对话。模型目录为预设，订阅资格、模型权限和额度以实际调用为准。" : qingyan ? "清言启动仅校验登录态，不发送对话。支持文本和工具调用兼容适配，MCP 由客户端执行；暂不支持图片。" : "DeepSeek 启动会登录启用账号，并发送后端自带的健康检查消息。";
         PortBox.Text = settings.Port.ToString(); QuotaBox.Text = settings.HourlyQuota.ToString(); ProxyBox.Text = settings.ProxyUrl;
         SearchEnabled.IsChecked = settings.SearchEnabled; EndpointBox.Text = settings.BaseUrl;
+        QingyanThinkingBox.IsChecked = settings.QingyanThinking; QingyanReuseBox.IsChecked = settings.QingyanReuseConversation;
         ApiKeyBox.Text = settings.ApiKey;
     }
     private void LoadAccounts()
@@ -500,6 +501,7 @@ public partial class MainWindow : Window
         {
             if (!int.TryParse(PortBox.Text, out var port) || !int.TryParse(QuotaBox.Text, out var quota)) throw new ArgumentException("端口和请求上限应填写整数。");
             var candidate = Clone(); candidate.Port = port; candidate.HourlyQuota = quota; candidate.ProxyUrl = ProxyBox.Text.Trim(); candidate.SearchEnabled = SearchEnabled.IsChecked == true;
+            candidate.QingyanThinking = QingyanThinkingBox.IsChecked == true; candidate.QingyanReuseConversation = QingyanReuseBox.IsChecked == true;
             Save(candidate); Tell("连接设置已保存。");
         }
         catch (Exception ex) { Error(ex); }
