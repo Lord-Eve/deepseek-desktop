@@ -27,6 +27,9 @@ public sealed class QingyanTurn(string prompt, bool search, bool thinking, strin
     // The latest full text snapshot from upstream. Unlike the concatenated deltas it is not
     // affected when the web page rewrites text it has already sent.
     public string Reply { get; internal set; } = "";
+    // Set when the web model used its built-in image generation; Images holds the https URLs.
+    public bool DrewImage { get; internal set; }
+    public List<string> Images { get; } = [];
 }
 
 // Protocol reference: Lequait/dsh-glm-web a774779de6d06017ec606b82dde1e51f26e4e3fe (MIT).
@@ -166,6 +169,7 @@ public sealed class QingyanClient(HttpClient http, Account account, Action<strin
                     if (root.TryGetProperty("error", out _) || root.TryGetProperty("status", out var fail) && fail.ToString() == "error") throw new UpstreamException(502, "清言中断了本次对话，请检查网页账号状态。");
                     string next = Flatten(root, "text", prompt), nextReasoning = Flatten(root, "think", prompt);
                     if (next.Length > 0) turn.Reply = next;
+                    CollectImages(root, turn);
                     string delta = Delta(ref text, next), thought = Delta(ref reasoning, nextReasoning);
                     if (delta.Length > 0 || thought.Length > 0) yield return new(delta, thought);
                     finished = root.TryGetProperty("status", out var state) && state.ToString() == "finish";
@@ -242,6 +246,26 @@ public sealed class QingyanClient(HttpClient http, Account account, Action<strin
         return string.Concat(pieces);
     }
 
+    // Image parts from the web model's built-in drawing (cogview): content items of type "image".
+    private static void CollectImages(JsonElement frame, QingyanTurn turn)
+    {
+        if (!frame.TryGetProperty("parts", out var parts) || parts.ValueKind != JsonValueKind.Array) return;
+        foreach (var part in parts.EnumerateArray())
+        {
+            if (!part.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Array) continue;
+            foreach (var item in content.EnumerateArray())
+            {
+                if (!item.TryGetProperty("type", out var kind) || kind.ToString() != "image") continue;
+                turn.DrewImage = true;
+                if (!item.TryGetProperty("image", out var images) || images.ValueKind != JsonValueKind.Array) continue;
+                foreach (var image in images.EnumerateArray())
+                    if (image.ValueKind == JsonValueKind.Object && image.TryGetProperty("image_url", out var url) && url.ValueKind == JsonValueKind.String
+                        && Uri.TryCreate(url.GetString(), UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && !turn.Images.Contains(uri.AbsoluteUri))
+                        turn.Images.Add(uri.AbsoluteUri);
+            }
+        }
+    }
+
     private static string Delta(ref string previous, string next)
     {
         if (next.Length == 0 || previous.StartsWith(next, StringComparison.Ordinal)) return "";
@@ -249,7 +273,10 @@ public sealed class QingyanClient(HttpClient http, Account account, Action<strin
         // Preserve punctuation; whitespace-only reformatting of an already emitted snapshot is not new content.
         string compact = string.Concat(next.Where(c => !char.IsWhiteSpace(c)));
         if (compact.Length > 0 && compact == string.Concat(previous.Where(c => !char.IsWhiteSpace(c)))) return "";
-        previous += next;
-        return next;
+        // Frames are full snapshots, so a snapshot that rewrote earlier text is not new text in full.
+        // Emit only what extends past the text already sent; the final reply uses the last snapshot.
+        string tail = next.Length > previous.Length ? next[previous.Length..] : "";
+        previous = next;
+        return tail;
     }
 }

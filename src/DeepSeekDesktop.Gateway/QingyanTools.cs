@@ -32,7 +32,7 @@ public sealed class QingyanTools
         if (from == entries.Count - 1 && entries[from].Role == "user" && !Enabled) return entries[from].Segment[(entries[from].Segment.IndexOf('\n') + 1)..].TrimEnd('\n');
         var prompt = new StringBuilder();
         for (int i = from; i < entries.Count; i++) prompt.Append(entries[i].Segment);
-        if (Enabled) prompt.Append("继续沿用本会话前面约定的工具调用协议与工具目录：需要工具就只输出完整调用块；不需要工具时直接回答用户。\n[assistant]\n");
+        if (Enabled) prompt.Append("继续沿用本会话前面约定的工具调用协议与工具目录：需要工具就只输出完整调用块，画图也必须调用列表中的工具而不是清言自带画图；不需要工具时直接回答用户。\n[assistant]\n");
         return prompt.ToString();
     }
 
@@ -115,7 +115,7 @@ public sealed class QingyanTools
         if (pending.Count > 0) throw new ArgumentException("历史工具调用缺少执行结果。");
         if (string.IsNullOrWhiteSpace(transcript.ToString())) throw new ArgumentException("消息内容不能为空。");
         if (!plan.Enabled) { plan.Prompt = transcript.ToString(); return plan; }
-        var instructions = new StringBuilder("你正在继续下面的对话。客户端提供了外部工具，工具由客户端执行。需要搜索时应调用列表中的搜索工具，不要用清言内置搜索替代，也不要声称已经执行未返回结果的调用。\n\n");
+        var instructions = new StringBuilder("你正在继续下面的对话。客户端提供了外部工具，工具由客户端执行。需要搜索时应调用列表中的搜索工具，不要用清言内置搜索替代；需要画图、生成或修改图片时必须调用列表中的对应工具，不要使用清言自带的画图功能；也不要声称已经执行未返回结果的调用。\n\n");
         instructions.Append(transcript).Append("\n工具调用协议：\n需要工具时，整条回复只输出以下格式的完整块，不要放在 Markdown 代码块里，不要输出旁白：\n")
             .Append(Open).Append("\n[call:列表中的实际工具名]{\"参数名\":\"参数值\"}[/call]\n").Append(Close)
             .Append("\n例如调用 ").Append(plan.tools.Keys.First()).Append(" 时，第二行以 [call:").Append(plan.tools.Keys.First()).Append("] 开头，紧跟参数 JSON 对象，再写 [/call]。方括号原样输出，不要转义，不要改写成 name/arguments 结构的 JSON。")

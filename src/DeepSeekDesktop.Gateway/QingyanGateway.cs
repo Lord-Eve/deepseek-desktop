@@ -202,13 +202,13 @@ public sealed class QingyanGateway : IAsyncDisposable
                     _ = selected.Client.DeleteAsync(resume!.Conversation);
                 }
             }
-            // Concatenated deltas are corrupted when the web page rewrites text it already sent; the
-            // final upstream snapshot is then tried as well.
-            string reply = text.ToString();
+            // Upstream frames are full snapshots, so the last one is the reply. Concatenated deltas can
+            // differ when the web page rewrote text it already sent; they remain a parsing fallback.
+            string reply = turn.Reply.Length > 0 ? turn.Reply : text.ToString();
             IReadOnlyList<QingyanToolCall> calls = [];
             if (tools.Enabled)
             {
-                var candidates = new[] { reply, turn.Reply }.Where(c => c.Length > 0).Distinct().ToArray();
+                var candidates = new[] { reply, text.ToString() }.Where(c => c.Length > 0).Distinct().ToArray();
                 UpstreamException? failure = null;
                 foreach (string candidate in candidates)
                 {
@@ -226,6 +226,15 @@ public sealed class QingyanGateway : IAsyncDisposable
                     // A text reply that later embeds a tool block also ends here, with an error frame if streaming began.
                     throw failure;
                 }
+            }
+            string images = "";
+            if (turn.DrewImage && calls.Count == 0)
+            {
+                // The web model drew with its built-in generator instead of calling the client's tool.
+                // Returning only its text would let the client claim an image it never received.
+                if (tools.Enabled) throw new UpstreamException(502, "清言使用了网页内置画图，没有调用客户端提供的画图工具，本次按失败处理。请重试，或改用其他模型通道画图。");
+                images = string.Concat(turn.Images.Select(url => "\n\n![图像](" + url + ")"));
+                reply += images;
             }
             string finish = calls.Count > 0 ? "tool_calls" : "stop";
             if (reuse && turn.Conversation.Length > 0)
@@ -245,7 +254,11 @@ public sealed class QingyanGateway : IAsyncDisposable
             {
                 await BeginAsync();
                 if (calls.Count == 0 && sent == 0 && reply.Length > 0) await ChunkAsync(context, id, created, new { content = reply }, null, cancellation.Token);
-                else if (calls.Count == 0 && sent > 0 && text.Length > sent) await ChunkAsync(context, id, created, new { content = text.ToString(sent, text.Length - sent) }, null, cancellation.Token);
+                else if (calls.Count == 0 && sent > 0)
+                {
+                    if (text.Length > sent) await ChunkAsync(context, id, created, new { content = text.ToString(sent, text.Length - sent) }, null, cancellation.Token);
+                    if (images.Length > 0) await ChunkAsync(context, id, created, new { content = images }, null, cancellation.Token);
+                }
                 for (int i = 0; i < calls.Count; i++)
                 {
                     var call = calls[i];

@@ -142,6 +142,28 @@ internal static class ToolBridgeChecks
             check(response.IsSuccessStatusCode && choice.GetProperty("finish_reason").GetString() == "tool_calls" && choice.GetProperty("message").GetProperty("tool_calls")[0].GetProperty("function").GetProperty("name").GetString() == ToolName, "A tool block whose earlier snapshot was rewritten must be parsed from the final snapshot.");
         }
         upstream.Snapshots = null;
+        // Built-in drawing must not pass for a completed client tool call.
+        upstream.Reply = "画好了，给你～"; upstream.ImageUrl = "https://fixture.example/drawn.png";
+        using (var response = await Send(Request()))
+        {
+            string body = await response.Content.ReadAsStringAsync();
+            check((int)response.StatusCode == 502 && body.Contains("内置画图") && upstream.LastPrompt.Contains("不要使用清言自带的画图功能"), "With tools available, a reply drawn by the built-in generator must fail instead of returning only its text.");
+        }
+        using (var response = await Send(Request("none")))
+        {
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            string content = json.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString()!;
+            check(response.IsSuccessStatusCode && content.StartsWith("画好了，给你～") && content.Contains("![图像](https://fixture.example/drawn.png)"), "Without tools, a built-in image must be returned as a Markdown link instead of being dropped.");
+        }
+        upstream.ImageUrl = null;
+        // A later snapshot that rewrites earlier text must replace it, not be appended to it.
+        upstream.Snapshots = ["好的，我来画", "画好了，给你～"];
+        using (var response = await Send(Request("none")))
+        {
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            check(json.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString() == "画好了，给你～", "Rewritten snapshots must not repeat earlier text in the final reply.");
+        }
+        upstream.Snapshots = null;
         upstream.Reply = "这是一段不需要调用工具的普通回答，长度足够分成多个上游片段。";
         using (var response = await Send(Request(stream: true)))
         {
@@ -190,6 +212,7 @@ internal static class ToolBridgeChecks
     {
         public string Reply = "", LastPrompt = "";
         public string[]? Snapshots;
+        public string? ImageUrl;
         public bool ToolMode, Search, Truncated;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation)
         {
@@ -201,7 +224,12 @@ internal static class ToolBridgeChecks
             var meta = json.RootElement.GetProperty("meta_data");
             ToolMode = meta.TryGetProperty("chat_mode", out var mode) && mode.GetString() == "zero";
             Search = meta.GetProperty("is_networking").GetBoolean();
-            string Frame(string text, string state) => "data: " + JsonSerializer.Serialize(new { conversation_id = "fixture-tools-conversation", status = state, parts = new[] { new { content = new[] { new { type = "text", text } } } } }) + "\n\n";
+            string Frame(string text, string state)
+            {
+                var parts = new List<object> { new { content = new[] { new { type = "text", text } } } };
+                if (ImageUrl != null && state == "finish") parts.Add(new { content = new[] { new { type = "image", image = new[] { new { image_url = ImageUrl } } } } });
+                return "data: " + JsonSerializer.Serialize(new { conversation_id = "fixture-tools-conversation", status = state, parts }) + "\n\n";
+            }
             string output = Snapshots != null ? string.Concat(Snapshots.Select((s, i) => Frame(s, i == Snapshots.Length - 1 ? "finish" : "processing")))
                 : Frame(Reply[..Math.Min(9, Reply.Length)], "processing") + Frame(Reply[..Math.Min(33, Reply.Length)], "processing") + (Truncated ? "" : Frame(Reply, "finish"));
             return new(HttpStatusCode.OK) { Content = new StreamContent(new FragmentedStream(Encoding.UTF8.GetBytes(output))) { Headers = { ContentType = new MediaTypeHeaderValue("text/event-stream") } } };
