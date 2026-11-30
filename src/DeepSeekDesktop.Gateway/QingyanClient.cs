@@ -15,6 +15,17 @@ public sealed class UpstreamException(int status, string message) : Exception(me
 
 public sealed record ChatDelta(string Text, string Reasoning);
 
+// One web turn. Conversation is "" for a new conversation and holds the upstream ID once known.
+// A kept conversation is not deleted by the client; the caller owns its cleanup.
+public sealed class QingyanTurn(string prompt, bool search, bool thinking, string conversation = "", bool keep = false)
+{
+    public string Prompt { get; } = prompt;
+    public bool Search { get; } = search;
+    public bool Thinking { get; } = thinking;
+    public bool Keep { get; } = keep;
+    public string Conversation { get; internal set; } = conversation;
+}
+
 // Protocol reference: Lequait/dsh-glm-web a774779de6d06017ec606b82dde1e51f26e4e3fe (MIT).
 // HTTP endpoints and payloads are implemented independently in C#; see THIRD-PARTY-NOTICES.md.
 public sealed class QingyanClient(HttpClient http, Account account, Action<string, string>? rotated = null)
@@ -99,21 +110,22 @@ public sealed class QingyanClient(HttpClient http, Account account, Action<strin
         throw new UpstreamException(502, $"清言拒绝请求（业务代码 {number}）。请检查网页账号状态或协议是否变化。");
     }
 
-    public async IAsyncEnumerable<ChatDelta> ChatAsync(string prompt, bool search, [EnumeratorCancellation] CancellationToken cancellation, bool toolMode = false)
+    public async IAsyncEnumerable<ChatDelta> ChatAsync(QingyanTurn turn, [EnumeratorCancellation] CancellationToken cancellation)
     {
         await CheckAsync(cancellation);
-        string conversation = "";
+        string prompt = turn.Prompt;
         try
         {
             var metadata = new Dictionary<string, object>
             {
                 ["channel"] = "", ["draft_id"] = "", ["if_plus_model"] = true, ["input_question_type"] = "xxxx",
-                ["is_networking"] = search, ["is_test"] = false, ["platform"] = "pc", ["quote_log_id"] = "", ["cogview"] = new { rm_label_watermark = false }
+                ["is_networking"] = turn.Search, ["is_test"] = false, ["platform"] = "pc", ["quote_log_id"] = "", ["cogview"] = new { rm_label_watermark = false }
             };
-            if (toolMode) metadata["chat_mode"] = "zero";
+            // chat_mode "zero" selects the web reasoning model, which answers noticeably later.
+            if (turn.Thinking) metadata["chat_mode"] = "zero";
             using var request = Request("/chatglm/backend-api/assistant/stream", access, new
             {
-                assistant_id = Assistant, conversation_id = "", project_id = "", chat_type = "user_chat",
+                assistant_id = Assistant, conversation_id = turn.Conversation, project_id = "", chat_type = "user_chat",
                 messages = new[] { new { role = "user", content = new[] { new { type = "text", text = prompt } } } },
                 meta_data = metadata
             }, true);
@@ -146,7 +158,7 @@ public sealed class QingyanClient(HttpClient http, Account account, Action<strin
                 {
                     using var frame = ParseFrame(payload);
                     var root = frame.RootElement;
-                    if (root.TryGetProperty("conversation_id", out var id) && id.ValueKind == JsonValueKind.String) conversation = id.GetString() ?? conversation;
+                    if (root.TryGetProperty("conversation_id", out var id) && id.ValueKind == JsonValueKind.String && id.GetString() is { Length: > 0 } value) turn.Conversation = value;
                     CheckCode(root);
                     if (root.TryGetProperty("error", out _) || root.TryGetProperty("status", out var fail) && fail.ToString() == "error") throw new UpstreamException(502, "清言中断了本次对话，请检查网页账号状态。");
                     string next = Flatten(root, "text", prompt), nextReasoning = Flatten(root, "think", prompt);
@@ -162,17 +174,20 @@ public sealed class QingyanClient(HttpClient http, Account account, Action<strin
         }
         finally
         {
-            if (conversation.Length > 0)
-            {
-                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                try
-                {
-                    using var request = Request("/chatglm/backend-api/assistant/conversation/delete", access, new { assistant_id = Assistant, conversation_id = conversation });
-                    using var response = await http.SendAsync(request, cleanup.Token);
-                }
-                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or ObjectDisposedException) { }
-            }
+            // Cleanup runs in the background so the reply is not held back by it.
+            if (!turn.Keep && turn.Conversation.Length > 0) _ = DeleteAsync(turn.Conversation);
         }
+    }
+
+    public async Task DeleteAsync(string conversation, int seconds = 10)
+    {
+        using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
+        try
+        {
+            using var request = Request("/chatglm/backend-api/assistant/conversation/delete", access, new { assistant_id = Assistant, conversation_id = conversation });
+            using var response = await http.SendAsync(request, cleanup.Token);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or ObjectDisposedException or InvalidOperationException) { }
     }
 
     private static JsonDocument ParseFrame(string payload)

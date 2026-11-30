@@ -110,6 +110,11 @@ internal static class Program
         typeof(MainWindow).GetField("settings", flags)!.SetValue(window, fixture);
         foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
         Check(((ComboBox)window.FindName("ProviderBox")).SelectedIndex == 1 && ((TextBlock)window.FindName("ModelHint")).Text.Contains("qingyan-default"), "Platform and model labels must agree.");
+        Check(((CheckBox)window.FindName("QingyanThinkingBox")).IsChecked == false && ((CheckBox)window.FindName("QingyanReuseBox")).IsChecked == false, "Qingyan thinking and conversation reuse must default to off.");
+        fixture.QingyanReuseConversation = true;
+        typeof(MainWindow).GetMethod("LoadSettings", flags)!.Invoke(window, null);
+        Check(((CheckBox)window.FindName("QingyanReuseBox")).IsChecked == true && ((CheckBox)window.FindName("QingyanThinkingBox")).IsChecked == false, "Saved Qingyan options must load into their own checkboxes.");
+        fixture.QingyanReuseConversation = false;
         Check(((FrameworkElement)window.FindName("DeepSeekCredentials")).Visibility == Visibility.Collapsed && ((FrameworkElement)window.FindName("QingyanCredentials")).Visibility == Visibility.Visible, "Qingyan must show token input instead of DeepSeek passwords.");
         var accounts = (ListBox)window.FindName("AccountList");
         Check(accounts.Items.Count == 1 && ReferenceEquals(accounts.Items[0], fixture.Accounts[1]), "Account management must filter by platform without exposing the token.");

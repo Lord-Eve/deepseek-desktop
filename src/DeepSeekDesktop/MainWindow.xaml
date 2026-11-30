@@ -118,7 +118,9 @@
        <TextBlock Text="该限制不会保证账号免受上游限制。" FontSize="11" Foreground="#7B879E" Margin="0,6,0,0"/>
        <TextBlock Text="上游代理地址（可选；留空直连）" Style="{StaticResource Label}"/><TextBox x:Name="ProxyBox" MaxLength="2048"/>
        <TextBlock Text="同时用于模型请求和程序内更新。Clash 等透明代理下载更新卡住时，可填其 HTTP 端口，例如 http://127.0.0.1:7897。" Foreground="#7B879E" FontSize="11" TextWrapping="Wrap" Margin="0,4,0,0"/>
-       <CheckBox x:Name="SearchEnabled" Content="未指定搜索选项时默认开启联网搜索" Margin="0,18,0,18"/>
+       <CheckBox x:Name="SearchEnabled" Content="未指定搜索选项时默认开启联网搜索" Margin="0,18,0,10"/>
+       <CheckBox x:Name="QingyanThinkingBox" Content="清言：开启深度思考（回答更慢；工具调用不稳时可尝试开启）" Margin="0,0,0,10"/>
+       <CheckBox x:Name="QingyanReuseBox" Content="清言：复用网页会话（实验；续聊时只发送新消息，历史长时更快）" Margin="0,0,0,18"/>
        <StackPanel Orientation="Horizontal"><Button Content="保存设置" Click="SaveSettings_Click" Background="#4D6BFE" Foreground="White"/><Button Content="重新生成 API Key" Click="RegenerateKey_Click"/></StackPanel>
       </StackPanel></Border>
       <Border Style="{StaticResource Card}"><StackPanel><TextBlock Text="数据与版本" FontSize="18" FontWeight="SemiBold"/><TextBlock x:Name="VersionDetail" Text="{Binding Source={x:Static local:App.Version}, StringFormat=桌面端 {0} · 协议引擎 ds-free-api v0.5.1}" Margin="0,14,0,8"/>

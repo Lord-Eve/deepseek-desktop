@@ -82,7 +82,7 @@ internal static class ToolBridgeChecks
         }
         var function = firstMessage.GetProperty("tool_calls")[0];
         using var arguments = JsonDocument.Parse(function.GetProperty("function").GetProperty("arguments").GetString()!);
-        check(function.GetProperty("function").GetProperty("name").GetString() == ToolName && arguments.RootElement.GetProperty("numResults").GetInt32() == 3 && upstream.ToolMode && !upstream.Search, "MCP arguments must reach the client; tool requests must use ordinary web mode without built-in search substitution.");
+        check(function.GetProperty("function").GetProperty("name").GetString() == ToolName && arguments.RootElement.GetProperty("numResults").GetInt32() == 3 && !upstream.ToolMode && !upstream.Search, "MCP arguments must reach the client; tool requests must not switch to the slower reasoning mode or built-in search unless enabled.");
         // The test client executes a simulated Exa tool. The gateway never connects to MCP or Exa.
         int executions = 0;
         string ExecuteExa() { executions++; return "模拟 Exa 结果：鲸鱼是哺乳动物。来源 https://fixture.example/exa-result"; }
@@ -112,9 +112,31 @@ internal static class ToolBridgeChecks
             string body = await response.Content.ReadAsStringAsync();
             check((int)response.StatusCode == 502 && !body.Contains("\"tool_calls\"") && !body.Contains("[DONE]"), "Invalid streaming arguments must fail before any executable tool event is emitted.");
         }
+        upstream.Reply = "这是一段不需要调用工具的普通回答，长度足够分成多个上游片段。";
+        using (var response = await Send(Request(stream: true)))
+        {
+            string body = await response.Content.ReadAsStringAsync();
+            var parts = body.Split('\n').Where(l => l.StartsWith("data: {", StringComparison.Ordinal)).Select(l => JsonDocument.Parse(l[6..]).RootElement.GetProperty("choices")[0].GetProperty("delta")).Where(d => d.TryGetProperty("content", out var c) && c.GetString()!.Length > 0).Select(d => d.GetProperty("content").GetString()!).ToList();
+            check(response.IsSuccessStatusCode && parts.Count > 1 && string.Concat(parts) == upstream.Reply && body.Contains("\"finish_reason\":\"stop\""), "With tools available, a reply that cannot be a tool block must stream as it arrives instead of waiting for completion.");
+        }
+        upstream.Reply = Envelope();
+        using (var response = await Send(Request(stream: true))) check(!(await response.Content.ReadAsStringAsync()).Contains("function_calls"), "A reply starting like a tool block must stay buffered and never leak the internal envelope.");
         upstream.Reply = Envelope(); upstream.Truncated = true;
         using (var response = await Send(Request(stream: true))) check((int)response.StatusCode == 502, "An upstream stream missing its completion marker must not execute even an apparently complete tool envelope.");
+
+        var thinkingSettings = new Settings { Provider = Providers.Qingyan, Port = Free(), HourlyQuota = 30, QingyanThinking = true, Accounts = [new Account { Provider = Providers.Qingyan, RefreshToken = "fixture-tools-refresh-0123456789" }] };
+        var thinkingUpstream = new ToolUpstream { Reply = "普通回答。" };
+        await using (var thinking = new QingyanGateway(thinkingSettings, handler: thinkingUpstream))
+        {
+            await thinking.StartAsync();
+            using var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { BaseAddress = new Uri(thinkingSettings.BaseUrl + "/") };
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", thinkingSettings.ApiKey);
+            using var response = await client.PostAsync("chat/completions", new StringContent(Request().GetRawText(), Encoding.UTF8, "application/json"));
+            check(response.IsSuccessStatusCode && thinkingUpstream.ToolMode, "The deep-thinking setting must select the web reasoning mode.");
+        }
     }
+
+    private static int Free() { var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); int port = ((IPEndPoint)listener.LocalEndpoint).Port; listener.Stop(); return port; }
 
     private static async Task<(List<JsonElement> Calls, string Finish)> StreamCalls(HttpResponseMessage response, Action<bool, string> check)
     {
