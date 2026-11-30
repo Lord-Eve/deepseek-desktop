@@ -202,14 +202,37 @@ public sealed class QingyanGateway : IAsyncDisposable
                     _ = selected.Client.DeleteAsync(resume!.Conversation);
                 }
             }
-            // A text reply that later embeds a tool block fails here and ends the stream with an error frame.
-            var calls = tools.Parse(text.ToString());
+            // Concatenated deltas are corrupted when the web page rewrites text it already sent; the
+            // final upstream snapshot is then tried as well.
+            string reply = text.ToString();
+            IReadOnlyList<QingyanToolCall> calls = [];
+            if (tools.Enabled)
+            {
+                var candidates = new[] { reply, turn.Reply }.Where(c => c.Length > 0).Distinct().ToArray();
+                UpstreamException? failure = null;
+                foreach (string candidate in candidates)
+                {
+                    try { calls = tools.Parse(candidate); reply = candidate; failure = null; break; }
+                    catch (UpstreamException ex) { failure ??= ex; }
+                }
+                if (failure != null)
+                {
+                    // The raw reply is the only way to see which format the web model produced. Kept local and redacted.
+                    foreach (string candidate in candidates)
+                    {
+                        string sample = candidate.Length > 800 ? candidate[..800] + "…" : candidate;
+                        log?.Invoke("清言工具调用格式无法识别，原始回复（前 800 字）：" + LogRedactor.Redact(sample.Replace("\r", "").Replace("\n", "⏎"), settings, ""));
+                    }
+                    // A text reply that later embeds a tool block also ends here, with an error frame if streaming began.
+                    throw failure;
+                }
+            }
             string finish = calls.Count > 0 ? "tool_calls" : "stop";
             if (reuse && turn.Conversation.Length > 0)
             {
                 lock (kept)
                 {
-                    kept[tools.ReplyKey(text.ToString(), calls)] = new(selected, turn.Conversation, DateTimeOffset.UtcNow);
+                    kept[tools.ReplyKey(reply, calls)] = new(selected, turn.Conversation, DateTimeOffset.UtcNow);
                     while (kept.Count > KeptLimit)
                     {
                         var oldest = kept.MinBy(k => k.Value.Used);
@@ -221,7 +244,8 @@ public sealed class QingyanGateway : IAsyncDisposable
             if (stream)
             {
                 await BeginAsync();
-                if (calls.Count == 0 && text.Length > sent) await ChunkAsync(context, id, created, new { content = text.ToString(sent, text.Length - sent) }, null, cancellation.Token);
+                if (calls.Count == 0 && sent == 0 && reply.Length > 0) await ChunkAsync(context, id, created, new { content = reply }, null, cancellation.Token);
+                else if (calls.Count == 0 && sent > 0 && text.Length > sent) await ChunkAsync(context, id, created, new { content = text.ToString(sent, text.Length - sent) }, null, cancellation.Token);
                 for (int i = 0; i < calls.Count; i++)
                 {
                     var call = calls[i];
@@ -232,7 +256,7 @@ public sealed class QingyanGateway : IAsyncDisposable
             }
             else
             {
-                var message = new System.Collections.Generic.Dictionary<string, object?> { ["role"] = "assistant", ["content"] = calls.Count > 0 ? null : text.ToString(), ["reasoning_content"] = reasoning.ToString() };
+                var message = new System.Collections.Generic.Dictionary<string, object?> { ["role"] = "assistant", ["content"] = calls.Count > 0 ? null : reply, ["reasoning_content"] = reasoning.ToString() };
                 if (calls.Count > 0) message["tool_calls"] = calls.Select(c => new { id = c.Id, type = "function", function = new { name = c.Name, arguments = c.Arguments } }).ToArray();
                 await context.Response.WriteAsJsonAsync(new { id, @object = "chat.completion", created, model = "qingyan-default", choices = new[] { new { index = 0, message, finish_reason = finish } } }, cancellation.Token);
             }

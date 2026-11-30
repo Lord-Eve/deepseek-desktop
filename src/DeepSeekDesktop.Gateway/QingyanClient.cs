@@ -24,6 +24,9 @@ public sealed class QingyanTurn(string prompt, bool search, bool thinking, strin
     public bool Thinking { get; } = thinking;
     public bool Keep { get; } = keep;
     public string Conversation { get; internal set; } = conversation;
+    // The latest full text snapshot from upstream. Unlike the concatenated deltas it is not
+    // affected when the web page rewrites text it has already sent.
+    public string Reply { get; internal set; } = "";
 }
 
 // Protocol reference: Lequait/dsh-glm-web a774779de6d06017ec606b82dde1e51f26e4e3fe (MIT).
@@ -162,6 +165,7 @@ public sealed class QingyanClient(HttpClient http, Account account, Action<strin
                     CheckCode(root);
                     if (root.TryGetProperty("error", out _) || root.TryGetProperty("status", out var fail) && fail.ToString() == "error") throw new UpstreamException(502, "清言中断了本次对话，请检查网页账号状态。");
                     string next = Flatten(root, "text", prompt), nextReasoning = Flatten(root, "think", prompt);
+                    if (next.Length > 0) turn.Reply = next;
                     string delta = Delta(ref text, next), thought = Delta(ref reasoning, nextReasoning);
                     if (delta.Length > 0 || thought.Length > 0) yield return new(delta, thought);
                     finished = root.TryGetProperty("status", out var state) && state.ToString() == "finish";

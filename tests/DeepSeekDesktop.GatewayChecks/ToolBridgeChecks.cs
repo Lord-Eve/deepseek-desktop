@@ -46,6 +46,25 @@ internal static class ToolBridgeChecks
         Reject(() => plan.Parse("[function_calls][call:" + ToolName + "]{\"query\":\"q\"}"), "Truncated tool envelopes must never execute.");
         Reject(() => plan.Parse(Envelope("{bad}")), "Malformed argument JSON must not be repaired into an empty call.");
         Reject(() => plan.Parse("这是例子：" + Envelope()), "A quoted or narrated envelope must not be treated as an executable call.");
+        string escapedName = ToolName.Replace("_", "\\_");
+        foreach (var (variant, label) in new[]
+        {
+            ("\\[function\\_calls\\]\n\\[call:" + escapedName + "\\]{\"query\":\"鲸鱼资料\"}\\[/call\\]\n\\[/function\\_calls\\]", "Markdown-escaped brackets and underscores"),
+            ("【function_calls】\n【call：" + ToolName + "】{\"query\":\"鲸鱼资料\"}【/call】\n【/function_calls】", "full-width brackets and colon"),
+            ("```\n" + Envelope("{\"query\":\"鲸鱼资料\"}") + "\n```", "a surrounding code fence"),
+            ("[function_calls]\n```json\n[call: " + ToolName + " ]{\"query\":\"鲸鱼资料\"}[/call]\n```\n[/function_calls]", "fence lines and spaces inside the block"),
+            ("[function_calls]\n[call:" + ToolName + "]{\"query\":\"鲸鱼资料\"}[/call]", "a missing closing tag after a complete call"),
+            ("[function_calls]\n{\"name\":\"" + ToolName + "\",\"arguments\":{\"query\":\"鲸鱼资料\"}}\n[/function_calls]", "a name/arguments JSON object"),
+            ("[function_calls]\n[{\"function\":{\"name\":\"" + ToolName + "\",\"arguments\":\"{\\\"query\\\":\\\"鲸鱼资料\\\"}\"}}]\n[/function_calls]", "an OpenAI-style array with string arguments"),
+        })
+        {
+            var variantCalls = plan.Parse(variant);
+            using var variantArgs = JsonDocument.Parse(variantCalls.Single().Arguments);
+            check(variantCalls[0].Name == ToolName && variantArgs.RootElement.GetProperty("query").GetString() == "鲸鱼资料", "Tool blocks with " + label + " must parse into the same validated call.");
+        }
+        Reject(() => plan.Parse("[function_calls]\n{\"name\":\"invented_search\",\"arguments\":{}}\n[/function_calls]"), "JSON-shaped calls must still be limited to declared tools.");
+        Reject(() => plan.Parse("[function_calls]\n{\"name\":\"" + ToolName + "\",\"arguments\":{}}\n[/function_calls]"), "JSON-shaped calls must still satisfy the parameter schema.");
+        check(!plan.StreamsAsText("\\[functi") && !plan.StreamsAsText("【function") && !plan.StreamsAsText("```") && plan.StreamsAsText("你好，这是普通回答"), "Partial escaped, full-width or fenced markers must not be streamed as plain text.");
         string pair = "[function_calls][call:" + ToolName + "]{\"query\":\"q\"}[/call][call:get_contents_exa]{\"urls\":[\"https://example.test\"]}[/call][/function_calls]";
         var parallel = QingyanTools.Prepare(Request(tools: [Definition, Fetch]));
         var pairCalls = parallel.Parse(pair);
@@ -68,7 +87,8 @@ internal static class ToolBridgeChecks
         int port = ((IPEndPoint)listener.LocalEndpoint).Port; listener.Stop();
         var settings = new Settings { Provider = Providers.Qingyan, Port = port, HourlyQuota = 30, Accounts = [new Account { Provider = Providers.Qingyan, RefreshToken = "fixture-tools-refresh-0123456789" }] };
         var upstream = new ToolUpstream { Reply = Envelope() };
-        await using var gateway = new QingyanGateway(settings, handler: upstream);
+        var toolLogs = new List<string>();
+        await using var gateway = new QingyanGateway(settings, log: toolLogs.Add, handler: upstream);
         await gateway.StartAsync();
         using var http = new HttpClient(new HttpClientHandler { UseProxy = false }) { BaseAddress = new Uri(settings.BaseUrl + "/"), Timeout = TimeSpan.FromSeconds(10) };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", settings.ApiKey);
@@ -112,6 +132,16 @@ internal static class ToolBridgeChecks
             string body = await response.Content.ReadAsStringAsync();
             check((int)response.StatusCode == 502 && !body.Contains("\"tool_calls\"") && !body.Contains("[DONE]"), "Invalid streaming arguments must fail before any executable tool event is emitted.");
         }
+        check(toolLogs.Any(l => l.Contains("原始回复") && l.Contains("[call:" + ToolName + "]{}") && !l.Contains('\n')), "An unparseable tool reply must be logged on one line so its actual format can be diagnosed.");
+        // The web page may rewrite text it already sent, which corrupts concatenated deltas.
+        upstream.Snapshots = ["[function_calls]\n[ca", "\\[function\\_calls\\]\n\\[call:" + ToolName.Replace("_", "\\_") + "\\]{\"query\":\"鲸鱼资料\"}\\[/call\\]\n\\[/function\\_calls\\]"];
+        using (var response = await Send(Request()))
+        {
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var choice = json.RootElement.GetProperty("choices")[0];
+            check(response.IsSuccessStatusCode && choice.GetProperty("finish_reason").GetString() == "tool_calls" && choice.GetProperty("message").GetProperty("tool_calls")[0].GetProperty("function").GetProperty("name").GetString() == ToolName, "A tool block whose earlier snapshot was rewritten must be parsed from the final snapshot.");
+        }
+        upstream.Snapshots = null;
         upstream.Reply = "这是一段不需要调用工具的普通回答，长度足够分成多个上游片段。";
         using (var response = await Send(Request(stream: true)))
         {
@@ -159,6 +189,7 @@ internal static class ToolBridgeChecks
     private sealed class ToolUpstream : HttpMessageHandler
     {
         public string Reply = "", LastPrompt = "";
+        public string[]? Snapshots;
         public bool ToolMode, Search, Truncated;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation)
         {
@@ -171,7 +202,8 @@ internal static class ToolBridgeChecks
             ToolMode = meta.TryGetProperty("chat_mode", out var mode) && mode.GetString() == "zero";
             Search = meta.GetProperty("is_networking").GetBoolean();
             string Frame(string text, string state) => "data: " + JsonSerializer.Serialize(new { conversation_id = "fixture-tools-conversation", status = state, parts = new[] { new { content = new[] { new { type = "text", text } } } } }) + "\n\n";
-            string output = Frame(Reply[..Math.Min(9, Reply.Length)], "processing") + Frame(Reply[..Math.Min(33, Reply.Length)], "processing") + (Truncated ? "" : Frame(Reply, "finish"));
+            string output = Snapshots != null ? string.Concat(Snapshots.Select((s, i) => Frame(s, i == Snapshots.Length - 1 ? "finish" : "processing")))
+                : Frame(Reply[..Math.Min(9, Reply.Length)], "processing") + Frame(Reply[..Math.Min(33, Reply.Length)], "processing") + (Truncated ? "" : Frame(Reply, "finish"));
             return new(HttpStatusCode.OK) { Content = new StreamContent(new FragmentedStream(Encoding.UTF8.GetBytes(output))) { Headers = { ContentType = new MediaTypeHeaderValue("text/event-stream") } } };
         }
     }

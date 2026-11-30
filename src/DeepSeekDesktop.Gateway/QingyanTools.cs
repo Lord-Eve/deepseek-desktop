@@ -41,8 +41,10 @@ public sealed class QingyanTools
     {
         if (!Enabled) return true;
         if (choice == "required") return false;
-        string start = replySoFar.TrimStart();
-        return start.Length > 0 && !Open.StartsWith(start.Length > Open.Length ? start[..Open.Length] : start, StringComparison.Ordinal);
+        string start = Normalize(replySoFar);
+        if (start.Length == 0 || Open.StartsWith(start.Length > Open.Length ? start[..Open.Length] : start, StringComparison.Ordinal)) return false;
+        // Escaped, full-width or fenced markers are only recognisable once they are complete.
+        return !("\\【［`".Contains(start[0]) && start.Length < 32);
     }
 
     private string Hash(IEnumerable<string> canonical)
@@ -116,6 +118,7 @@ public sealed class QingyanTools
         var instructions = new StringBuilder("你正在继续下面的对话。客户端提供了外部工具，工具由客户端执行。需要搜索时应调用列表中的搜索工具，不要用清言内置搜索替代，也不要声称已经执行未返回结果的调用。\n\n");
         instructions.Append(transcript).Append("\n工具调用协议：\n需要工具时，整条回复只输出以下格式的完整块，不要放在 Markdown 代码块里，不要输出旁白：\n")
             .Append(Open).Append("\n[call:列表中的实际工具名]{\"参数名\":\"参数值\"}[/call]\n").Append(Close)
+            .Append("\n例如调用 ").Append(plan.tools.Keys.First()).Append(" 时，第二行以 [call:").Append(plan.tools.Keys.First()).Append("] 开头，紧跟参数 JSON 对象，再写 [/call]。方括号原样输出，不要转义，不要改写成 name/arguments 结构的 JSON。")
             .Append("\n工具名必须与目录完全一致。参数必须为 JSON 对象，遵循参数 schema，不得漏掉 required 字段。一次多个调用可在同一个块内使用多对 [call:...]...[/call]。工具结果以 [TOOL_RESULT for 调用ID] (工具名) 回传；收到结果后再回答或发起下一次调用。不要自行编造工具结果。\n");
         if (!plan.parallel) instructions.Append("本次最多调用一个工具。\n");
         if (plan.choice == "required") instructions.Append("本次必须调用至少一个工具，不能直接给出最终答案。\n");
@@ -160,45 +163,83 @@ public sealed class QingyanTools
     public IReadOnlyList<QingyanToolCall> Parse(string reply)
     {
         if (!Enabled) return [];
-        string text = reply.Trim();
+        string text = Normalize(reply);
         if (!text.StartsWith(Open, StringComparison.Ordinal))
         {
             if (choice == "required" || text.Contains(Open, StringComparison.Ordinal) || text.Contains("[call:", StringComparison.Ordinal) || text.Contains(Close, StringComparison.Ordinal)) throw Failure("清言未按要求返回完整工具调用块，请重试或切换模型通道。");
             return [];
         }
+        // A block whose last call is complete but whose closing tag is missing is still unambiguous.
+        if (!text.EndsWith(Close, StringComparison.Ordinal) && text.EndsWith("[/call]", StringComparison.Ordinal)) text += Close;
         if (!text.EndsWith(Close, StringComparison.Ordinal)) throw Failure("清言工具调用块不完整，未发送给客户端执行。");
         var calls = new List<QingyanToolCall>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        void Add(string name, JsonElement arguments)
+        {
+            if (!tools.TryGetValue(name, out var definition) || forcedName.Length > 0 && name != forcedName) throw Failure("清言返回了工具目录之外或未按指定选择的工具，未执行。");
+            if (arguments.ValueKind != JsonValueKind.Object) throw Failure("工具参数必须为 JSON 对象。");
+            if (definition.TryGetProperty("parameters", out var schema) && !Matches(arguments, schema)) throw Failure("清言返回的工具参数不符合声明的 schema，未发送给客户端执行。");
+            string serialized = JsonSerializer.Serialize(arguments);
+            if (seen.Add(name + "\0" + serialized)) calls.Add(new("call_" + Guid.NewGuid().ToString("N"), name, serialized));
+            if (calls.Count > 16 || !parallel && calls.Count > 1) throw Failure("清言返回的工具调用数量超过本次允许范围。");
+        }
         int position = Open.Length, end = text.Length - Close.Length;
         void SkipSpace() { while (position < end && char.IsWhiteSpace(text[position])) position++; }
-        while (position < end)
+        SkipSpace();
+        if (position < end && (text[position] == '{' || text[position] == '[' && !text.AsSpan(position, end - position).StartsWith("[call:", StringComparison.Ordinal)))
+        {
+            // Models often write the familiar JSON shape inside the block instead of [call:...] pairs.
+            try
+            {
+                using var json = JsonDocument.Parse(text[position..end]);
+                foreach (var item in json.RootElement.ValueKind == JsonValueKind.Array ? json.RootElement.EnumerateArray().ToArray() : [json.RootElement]) Add(JsonCall(item, out var arguments), arguments);
+            }
+            catch (JsonException) { throw Failure("清言返回了无效的工具调用 JSON，未发送给客户端执行。"); }
+        }
+        else while (position < end)
         {
             SkipSpace(); if (position == end) break;
             if (!text.AsSpan(position, end - position).StartsWith("[call:", StringComparison.Ordinal)) throw Failure("清言工具调用格式无效，未执行。");
             int nameEnd = text.IndexOf(']', position + 6);
             if (nameEnd < 0 || nameEnd >= end) throw Failure("清言工具名不完整。");
             string name = text[(position + 6)..nameEnd].Trim();
-            if (!tools.TryGetValue(name, out var definition) || forcedName.Length > 0 && name != forcedName) throw Failure("清言返回了工具目录之外或未按指定选择的工具，未执行。");
             position = nameEnd + 1; SkipSpace();
             int jsonEnd = ObjectEnd(text, position, end);
-            string arguments;
-            try
-            {
-                using var json = JsonDocument.Parse(text[position..jsonEnd]);
-                if (json.RootElement.ValueKind != JsonValueKind.Object) throw Failure("工具参数必须为 JSON 对象。");
-                if (definition.TryGetProperty("parameters", out var schema) && !Matches(json.RootElement, schema)) throw Failure("清言返回的工具参数不符合声明的 schema，未发送给客户端执行。");
-                arguments = JsonSerializer.Serialize(json.RootElement);
-            }
+            try { using var json = JsonDocument.Parse(text[position..jsonEnd]); Add(name, json.RootElement); }
             catch (JsonException) { throw Failure("清言返回了无效的工具参数 JSON，未发送给客户端执行。"); }
             position = jsonEnd; SkipSpace();
             if (!text.AsSpan(position, end - position).StartsWith("[/call]", StringComparison.Ordinal)) throw Failure("清言工具调用缺少结束标记，未执行。");
             position += "[/call]".Length;
-            if (seen.Add(name + "\0" + arguments)) calls.Add(new("call_" + Guid.NewGuid().ToString("N"), name, arguments));
-            if (calls.Count > 16 || !parallel && calls.Count > 1) throw Failure("清言返回的工具调用数量超过本次允许范围。");
         }
         if (calls.Count == 0) throw Failure("清言返回了空工具调用块。");
         return calls;
     }
+
+    // {"name":..,"arguments":{..} or "{..}"}, also nested under "function"; "parameters"/"args" accepted.
+    private static string JsonCall(JsonElement item, out JsonElement arguments)
+    {
+        if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("function", out var inner) && inner.ValueKind == JsonValueKind.Object) item = inner;
+        if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String) throw Failure("清言工具调用 JSON 缺少工具名。");
+        arguments = default;
+        foreach (string key in new[] { "arguments", "parameters", "args" })
+            if (item.TryGetProperty(key, out var value)) { arguments = value; break; }
+        if (arguments.ValueKind == JsonValueKind.Undefined) arguments = JsonDocument.Parse("{}").RootElement;
+        else if (arguments.ValueKind == JsonValueKind.String)
+        {
+            try { arguments = JsonDocument.Parse(arguments.GetString()!).RootElement; }
+            catch (JsonException) { throw Failure("清言返回了无效的工具参数 JSON，未发送给客户端执行。"); }
+        }
+        return name.GetString()!.Trim();
+    }
+
+    // Undo cosmetic changes the web page or model makes to the markers: escaped or full-width
+    // brackets, full-width colons, spacing and Markdown code fences. Argument JSON is left as is.
+    private static readonly Regex Marker = new(@"\\?[\[【［]\s*(?<close>/)?\s*(?:(?<block>function\\?_calls)|call\s*(?:[:：]\s*(?<name>[A-Za-z0-9_\\-]{1,80}?))?)\s*\\?[\]】］]", RegexOptions.CultureInvariant);
+    private static readonly Regex Fence = new(@"^[ \t]*```[A-Za-z0-9_-]*[ \t]*\r?$\n?", RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    internal static string Normalize(string reply) => Marker.Replace(Fence.Replace(reply, ""), m =>
+        m.Groups["block"].Success ? (m.Groups["close"].Success ? Close : Open)
+        : m.Groups["close"].Success ? "[/call]"
+        : m.Groups["name"].Success ? "[call:" + m.Groups["name"].Value.Replace("\\", "") + "]" : m.Value).Trim();
 
     private static int ObjectEnd(string text, int start, int end)
     {
