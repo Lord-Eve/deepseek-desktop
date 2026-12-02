@@ -99,11 +99,27 @@ public sealed class QingyanClient(HttpClient http, Account account, Action<strin
         expires = DateTimeOffset.UtcNow.AddHours(2);
     }
 
+    // Upstream waits; adjustable so checks do not have to wait the full time.
+    internal static TimeSpan FirstFrameTimeout { get; set; } = TimeSpan.FromSeconds(45);
+    internal static TimeSpan IdleTimeout { get; set; } = TimeSpan.FromSeconds(60);
+
+    private static async Task<T> Guard<T>(Func<Task<T>> action, CancellationToken outer, bool first)
+    {
+        try { return await action(); }
+        catch (OperationCanceledException) when (!outer.IsCancellationRequested)
+        {
+            throw new UpstreamException(504, first
+                ? $"清言 {FirstFrameTimeout.TotalSeconds:0} 秒内没有开始回复，网页端可能繁忙；已提前结束本次请求，避免之后回复过时的消息。"
+                : $"清言回复中途停顿超过 {IdleTimeout.TotalSeconds:0} 秒，已结束本次请求。");
+        }
+    }
+
     private void CheckHttp(HttpResponseMessage response)
     {
         int status = (int)response.StatusCode;
         if (status is 401 or 403) { access = ""; throw new UpstreamException(401, "清言登录态失效或账号受限，请在浏览器确认账号状态并重新获取登录态。"); }
         if (status == 429) throw new UpstreamException(429, "清言请求受到限流，请稍后重试。");
+        if (status is 502 or 503 or 504) throw new UpstreamException(502, $"清言网页端暂时繁忙或超时（HTTP {status}），请稍后再试。");
         if (!response.IsSuccessStatusCode) throw new UpstreamException(502, $"清言上游返回 HTTP {status}，请检查网络或账号状态。");
     }
 
@@ -135,7 +151,12 @@ public sealed class QingyanClient(HttpClient http, Account account, Action<strin
                 messages = new[] { new { role = "user", content = new[] { new { type = "text", text = prompt } } } },
                 meta_data = metadata
             }, true);
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation);
+            // When the web service is overloaded it holds the request for about two minutes before a 504.
+            // Give up earlier so the account is free again and the client does not answer stale messages.
+            using var watchdog = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            watchdog.CancelAfter(FirstFrameTimeout);
+            bool started = false;
+            using var response = await Guard(() => http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, watchdog.Token), cancellation, true);
             CheckHttp(response);
             if (response.Content.Headers.ContentType?.MediaType != "text/event-stream")
             {
@@ -152,7 +173,8 @@ public sealed class QingyanClient(HttpClient http, Account account, Action<strin
             var data = new StringBuilder();
             while (true)
             {
-                string? line = await reader.ReadLineAsync(cancellation);
+                string? line = await Guard(() => reader.ReadLineAsync(watchdog.Token).AsTask(), cancellation, !started);
+                if (line != null) { started = true; watchdog.CancelAfter(IdleTimeout); }
                 if (line != null && line.Length > 0)
                 {
                     if (line.StartsWith("data:", StringComparison.Ordinal)) data.Append(line[5..].TrimStart()).Append('\n');

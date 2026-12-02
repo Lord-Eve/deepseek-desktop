@@ -23,6 +23,8 @@ public sealed class QingyanGateway : IAsyncDisposable
     }
     private sealed record Kept(Slot Slot, string Conversation, DateTimeOffset Used);
     private const int KeptLimit = 32;
+    // A chat message that waited this long for its account would be answered after the conversation moved on.
+    internal static TimeSpan QueueTimeout { get; set; } = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan KeptLifetime = TimeSpan.FromMinutes(30);
     private readonly Settings settings;
     private readonly HttpClient http;
@@ -127,6 +129,7 @@ public sealed class QingyanGateway : IAsyncDisposable
             if (Interlocked.Increment(ref pending) > 8) { Interlocked.Decrement(ref pending); if (resume != null) _ = resume.Slot.Client.DeleteAsync(resume.Conversation); await ErrorAsync(context, 429, "清言请求队列已满，请稍后重试。", cancellation.Token); return; }
             try
             {
+                var queued = System.Diagnostics.Stopwatch.StartNew();
                 while (selected == null)
                 {
                     bool available = false;
@@ -151,6 +154,12 @@ public sealed class QingyanGateway : IAsyncDisposable
                     }
                     finally { gate.Release(); }
                     if (!available) { await ErrorAsync(context, slots.All(s => Volatile.Read(ref s.State) == 3) ? 503 : 429, "清言账号不可用或已达到本机每小时请求上限。", cancellation.Token); return; }
+                    if (selected == null && queued.Elapsed > QueueTimeout)
+                    {
+                        if (resume != null) _ = resume.Slot.Client.DeleteAsync(resume.Conversation);
+                        log?.Invoke($"清言账号正忙，一条请求排队超过 {QueueTimeout.TotalSeconds:0} 秒，已放弃。");
+                        await ErrorAsync(context, 503, $"清言账号正忙，排队超过 {QueueTimeout.TotalSeconds:0} 秒，已放弃本条请求，避免之后回复过时的消息。", cancellation.Token); return;
+                    }
                     if (selected == null) await Task.Delay(100, cancellation.Token);
                 }
                 acquired = true;
@@ -195,7 +204,7 @@ public sealed class QingyanGateway : IAsyncDisposable
                     }
                     break;
                 }
-                catch (UpstreamException ex) when (continuing && !received && ex.Status is not (401 or 429))
+                catch (UpstreamException ex) when (continuing && !received && ex.Status is not (401 or 429 or 504))
                 {
                     // The kept conversation may have expired upstream; resend the full history once.
                     log?.Invoke("续接清言会话未成功，已改用新会话重新发送完整历史。");

@@ -187,6 +187,45 @@ await using (reuseGateway) using (reuseClient)
         Check(retried.IsSuccessStatusCode && reuseUpstream.LastConversation == "" && reuseUpstream.LastPrompt.Contains("[user]\n再说一遍") && reuseUpstream.LastPrompt.Contains("[system]\n只用中文"), "A rejected continuation must fall back to a new conversation with the full history.");
 }
 Check(reuseUpstream.Deletes >= 3, "Stopping must delete conversations that were kept for reuse.");
+// An overloaded web service holds requests for minutes; the gateway must give up early instead of
+// answering long after the chat moved on.
+QingyanClient.FirstFrameTimeout = TimeSpan.FromSeconds(1); QingyanClient.IdleTimeout = TimeSpan.FromSeconds(1);
+try
+{
+    foreach (var (mode, expected, label) in new[] { ("wait", "没有开始回复", "no first frame"), ("stall", "停顿", "a stalled stream") })
+    {
+        var hung = new FakeUpstream { Mode = mode };
+        var (hungGateway, hungClient) = await Open(SettingsFor(), hung);
+        await using (hungGateway) using (hungClient)
+        {
+            var watch = Stopwatch.StartNew();
+            using var response = await Post(hungClient, requestBody);
+            string body = await response.Content.ReadAsStringAsync();
+            Check((int)response.StatusCode == 504 && body.Contains(expected) && watch.Elapsed < TimeSpan.FromSeconds(5), "Upstream with " + label + " must fail within the watchdog time.");
+        }
+    }
+    QingyanClient.FirstFrameTimeout = TimeSpan.FromSeconds(10); QingyanGateway.QueueTimeout = TimeSpan.FromSeconds(1);
+    var busy = new FakeUpstream { Mode = "wait" };
+    var (busyGateway, busyClient) = await Open(SettingsFor(), busy);
+    await using (busyGateway) using (busyClient)
+    {
+        var first = Post(busyClient, requestBody);
+        await busy.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var watch = Stopwatch.StartNew();
+        using var queued = await Post(busyClient, requestBody);
+        Check((int)queued.StatusCode == 503 && (await queued.Content.ReadAsStringAsync()).Contains("排队超过") && watch.Elapsed < TimeSpan.FromSeconds(4) && busy.Chats == 1, "A request queued behind a busy account must be dropped instead of being answered minutes later.");
+        await busyGateway.DisposeAsync();
+        try { using var ignored = await first; } catch (HttpRequestException) { }
+    }
+}
+finally { QingyanClient.FirstFrameTimeout = TimeSpan.FromSeconds(45); QingyanClient.IdleTimeout = TimeSpan.FromSeconds(60); QingyanGateway.QueueTimeout = TimeSpan.FromSeconds(60); }
+var overloaded = new FakeUpstream { Mode = "gateway-timeout" };
+var (overloadedGateway, overloadedClient) = await Open(SettingsFor(), overloaded);
+await using (overloadedGateway) using (overloadedClient)
+{
+    using var response = await Post(overloadedClient, requestBody);
+    Check((int)response.StatusCode == 502 && (await response.Content.ReadAsStringAsync()).Contains("繁忙或超时（HTTP 504）"), "An upstream 504 must be reported as a busy web service.");
+}
 await ToolBridgeChecks.RunAsync(Check);
 Console.WriteLine($"PASS: {checks} Qingyan gateway and mock upstream checks (no real accounts)");
 
@@ -226,6 +265,8 @@ sealed class FakeUpstream : HttpMessageHandler
             Interlocked.Decrement(ref Active);
         }
         if (Mode == "rate") return new(HttpStatusCode.TooManyRequests) { Content = new StringContent("upstream detail must stay private") };
+        if (Mode == "gateway-timeout") return new(HttpStatusCode.GatewayTimeout) { Content = new StringContent("<html>504</html>") };
+        if (Mode == "stall") return new(HttpStatusCode.OK) { Content = new StreamContent(new StallingStream(Encoding.UTF8.GetBytes("data: " + JsonSerializer.Serialize(new { conversation_id = "fixture-conversation", status = "processing", parts = new[] { new { content = new[] { new { type = "text", text = "开头" } } } } }) + "\n\n"))) { Headers = { ContentType = new MediaTypeHeaderValue("text/event-stream") } } };
         if (Mode == "auth") return new(HttpStatusCode.Unauthorized) { Content = new StringContent("fixture-access-only") };
         var content = body.RootElement.GetProperty("messages")[0].GetProperty("content");
         if (content.ValueKind != JsonValueKind.Array) throw new Exception("Web content must use content blocks.");
@@ -236,6 +277,19 @@ sealed class FakeUpstream : HttpMessageHandler
         return new(HttpStatusCode.OK) { Content = new StreamContent(new FragmentedStream(Encoding.UTF8.GetBytes(sse))) { Headers = { ContentType = new MediaTypeHeaderValue("text/event-stream") } } };
     }
     private static HttpResponseMessage Json(string value) => new(HttpStatusCode.OK) { Content = new StringContent(value, Encoding.UTF8, "application/json") };
+}
+
+// Sends its bytes, then never sends more: an upstream that stops mid-reply.
+sealed class StallingStream(byte[] bytes) : MemoryStream(bytes)
+{
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        int read = await base.ReadAsync(buffer, cancellationToken);
+        if (read > 0) return read;
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        return 0;
+    }
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 }
 
 sealed class FragmentedStream(byte[] bytes) : MemoryStream(bytes)
