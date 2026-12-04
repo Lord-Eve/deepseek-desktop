@@ -107,6 +107,20 @@ internal static class Program
             var buddyTest = DeepSeekDesktop.Gateway.BuddyProtocol.Chat(buddyTestPayload, new[] { new DeepSeekDesktop.Gateway.BuddyModel("hy4-preview", "Hy4", ReasoningEfforts: new[] { "high" }) });
             Check(!buddyTestPayload.TryGetProperty("reasoning_effort", out _) && buddyTest["model"]?.ToString() == "hy4-preview", "The desktop Buddy test must use model defaults rather than force unsupported reasoning=none.");
         }
+        {
+            var deepAiTestSettings = new Settings { Provider = Providers.DeepAi, DeepAiModel = "glm-5.3-flash" };
+            var deepAiTestPayload = System.Text.Json.JsonSerializer.SerializeToElement(requestFactory.Invoke(null, new object[] { deepAiTestSettings }));
+            var deepAiTest = DeepSeekDesktop.Gateway.DeepAiProtocol.Chat(deepAiTestPayload, new[] { new DeepSeekDesktop.Gateway.DeepAiModel("glm-5.3-flash", "GLM 5.3 Flash", 320000, 131072, null, "0", true, true) });
+            Check(!deepAiTestPayload.TryGetProperty("reasoning_effort", out _) && deepAiTest["model"]?.ToString() == "glm-5.3-flash", "The desktop DeepAI test must use model defaults and pass DeepAiProtocol validation.");
+            var deepAiResponsesSettings = new Settings { Provider = Providers.DeepAi, DeepAiModel = "gpt-6.2-astra" };
+            var responsesFactory = typeof(MainWindow).Assembly.GetType("DeepSeekDesktop.EngineHost")!.GetMethod("TestResponsesRequest", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var responsesPayload = System.Text.Json.JsonSerializer.SerializeToElement(responsesFactory.Invoke(null, new object[] { deepAiResponsesSettings }));
+            var nativeTest = DeepSeekDesktop.Gateway.DeepAiProtocol.NativeResponses(responsesPayload, new[] { new DeepSeekDesktop.Gateway.DeepAiModel("gpt-6.2-astra", "GPT-6.2 Astra", 320000, 128000, "openai-responses", "40", true, true) });
+            Check(nativeTest["model"]?.ToString() == "gpt-6.2-astra" && nativeTest["store"]?.GetValue<bool>() == false, "The desktop DeepAI responses-only test payload must pass NativeResponses validation.");
+            var extractReply = typeof(MainWindow).Assembly.GetType("DeepSeekDesktop.EngineHost")!.GetMethod("ExtractResponsesTestReply", BindingFlags.Static | BindingFlags.NonPublic)!;
+            using var sampleResp = System.Text.Json.JsonDocument.Parse("""{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"连接成功"}]}]}""");
+            Check((string)extractReply.Invoke(null, new object[] { sampleResp.RootElement })! == "连接成功", "ExtractResponsesTestReply must extract output_text from Responses output.");
+        }
         typeof(MainWindow).GetField("settings", flags)!.SetValue(window, fixture);
         foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
         Check(((ComboBox)window.FindName("ProviderBox")).SelectedIndex == 1 && ((TextBlock)window.FindName("ModelHint")).Text.Contains("qingyan-default"), "Platform and model labels must agree.");
@@ -159,6 +173,35 @@ internal static class Program
             typeof(MainWindow).GetField("buddyOperationCancellation", flags)!.SetValue(window, null);
             typeof(MainWindow).GetMethod("UpdateState", flags)!.Invoke(window, null);
         }
+        fixture.Provider = Providers.DeepAi;
+        var deepAiAccount = new Account { Provider = Providers.DeepAi, Name = "DeepAI fixture", AccessToken = "fixture-deepai-apikey-0123456789" };
+        fixture.Accounts.Add(deepAiAccount);
+        foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
+        Check(((ComboBox)window.FindName("ProviderBox")).SelectedIndex == 5 && ((FrameworkElement)window.FindName("DeepAiCredentials")).Visibility == Visibility.Visible && ((FrameworkElement)window.FindName("BuddyModelPanel")).Visibility == Visibility.Visible && ((FrameworkElement)window.FindName("BuddyCredentials")).Visibility == Visibility.Collapsed && ((FrameworkElement)window.FindName("DeepSeekCredentials")).Visibility == Visibility.Collapsed, "DeepAI Code must show its browser login / Api-Key controls and dynamic model panel.");
+        Check(((TextBlock)window.FindName("BuddyModelsStatus")).Text.Contains("DeepAI Code"), "Cold-loading DeepAI Code must initialize BuddyModelsStatus with DeepAI wording rather than Buddy wording.");
+        Check(((ComboBox)window.FindName("BuddyModelBox")).IsEditable && ((ComboBox)window.FindName("BuddyModelBox")).Text == "glm-5.3-flash" && accounts.Items.Count == 1 && !accounts.Items[0].ToString()!.Contains("fixture-deepai-apikey"), "DeepAI Code account filtering must hide Api-Key values and retain an editable default model.");
+        accounts.SelectedIndex = 0;
+        Check(((PasswordBox)window.FindName("DeepAiApiKeyBox")).Password.Length == 0 && ((TextBlock)window.FindName("DeepAiLoginStatus")).Text.Contains("已保存"), "Selecting a saved DeepAI Code account must keep its Api-Key hidden.");
+        var modelCache = (Dictionary<string, string[]>)typeof(MainWindow).GetField("buddyModels", flags)!.GetValue(window)!;
+        modelCache[Providers.DeepAi + ":" + deepAiAccount.Id] = ["stale-cached-model"];
+        using (var isolatedSaveDir = new TempDataScope())
+        {
+            ((PasswordBox)window.FindName("DeepAiApiKeyBox")).Password = "fixture-deepai-new-apikey-9876543210";
+            typeof(MainWindow).GetMethod("SaveAccount_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+            Check(!modelCache.ContainsKey(Providers.DeepAi + ":" + deepAiAccount.Id), "Replacing a DeepAI account's Api-Key must clear its cached model catalog.");
+        }
+        typeof(MainWindow).GetField("settings", flags)!.SetValue(window, fixture);
+        foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
+        using (var deepAiOp = new CancellationTokenSource())
+        {
+            typeof(MainWindow).GetField("deepAiOperationCancellation", flags)!.SetValue(window, deepAiOp);
+            typeof(MainWindow).GetMethod("UpdateState", flags)!.Invoke(window, null);
+            Check(!((Button)window.FindName("StartButton")).IsEnabled && !((ComboBox)window.FindName("ProviderBox")).IsEnabled && !((Button)window.FindName("SaveAccountButton")).IsEnabled && !((Button)window.FindName("RefreshBuddyModelsButton")).IsEnabled && ((Button)window.FindName("CancelDeepAiLoginButton")).IsEnabled && ((Button)window.FindName("CancelBuddyOperationButton")).Visibility == Visibility.Visible, "DeepAI login and queries must block competing mutations while keeping cancellation available.");
+            typeof(MainWindow).GetMethod("CancelDeepAiLogin_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+            Check(deepAiOp.IsCancellationRequested, "The DeepAI cancel action must cancel the active operation.");
+            typeof(MainWindow).GetField("deepAiOperationCancellation", flags)!.SetValue(window, null);
+            typeof(MainWindow).GetMethod("UpdateState", flags)!.Invoke(window, null);
+        }
         int closeAttempts = 0;
         typeof(MainWindow).GetField("availableRelease", flags)!.SetValue(window, new DesktopRelease(new Version(0, 4, 1), UpdateFeed.ReleasesUrl));
         typeof(MainWindow).GetMethod("UpdateState", flags)!.Invoke(window, null);
@@ -207,7 +250,7 @@ internal static class Program
             typeof(MainWindow).GetField("settings", flags)!.SetValue(window, boundSettings);
             typeof(MainWindow).GetMethod("SaveServiceDesired", flags)!.Invoke(window, new object[] { true });
             Check(SavedDesired() == true && ReferenceEquals(typeof(MainWindow).GetField("settings", flags)!.GetValue(window), boundSettings) && boundSettings.ServiceDesired == true && boundSettings.Accounts[0] == boundAccount, "Saving the service state must keep the Account objects bound to the account list.");
-            foreach (string provider in new[] { Providers.DeepSeek, Providers.Qingyan, Providers.Grok, Providers.CodeBuddy, Providers.WorkBuddy })
+            foreach (string provider in new[] { Providers.DeepSeek, Providers.Qingyan, Providers.Grok, Providers.CodeBuddy, Providers.WorkBuddy, Providers.DeepAi })
             {
                 // No enabled account: validation fails before any network or process work. A dialog here would hang the check.
                 typeof(MainWindow).GetField("settings", flags)!.SetValue(window, new Settings { Provider = provider, ServiceDesired = true });
@@ -259,5 +302,17 @@ internal static class Program
             yield return child;
             foreach (var descendant in Descendants(child)) yield return descendant;
         }
+    }
+}
+
+file sealed class TempDataScope : IDisposable
+{
+    private readonly string path = Path.Combine(Path.GetTempPath(), "deepseek-desktop-ui-save-" + Guid.NewGuid().ToString("N"));
+    private readonly string? previous = Environment.GetEnvironmentVariable("DEEPSEEK_DESKTOP_DATA_DIR");
+    public TempDataScope() => Environment.SetEnvironmentVariable("DEEPSEEK_DESKTOP_DATA_DIR", path);
+    public void Dispose()
+    {
+        Environment.SetEnvironmentVariable("DEEPSEEK_DESKTOP_DATA_DIR", previous);
+        if (Directory.Exists(path)) Directory.Delete(path, true);
     }
 }

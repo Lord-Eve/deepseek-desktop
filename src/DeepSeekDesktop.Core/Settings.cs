@@ -26,7 +26,7 @@ public sealed class Account
 
 public static class Providers
 {
-    public const string DeepSeek = "deepseek", Qingyan = "qingyan", Grok = "grok", CodeBuddy = "codebuddy", WorkBuddy = "workbuddy";
+    public const string DeepSeek = "deepseek", Qingyan = "qingyan", Grok = "grok", CodeBuddy = "codebuddy", WorkBuddy = "workbuddy", DeepAi = "deepai";
     private static readonly HashSet<string> CodeBuddyLoginHosts = new(StringComparer.OrdinalIgnoreCase)
     {
         "copilot.tencent.com", "www.codebuddy.cn", "codebuddy.cn", "www.workbuddy.cn", "workbuddy.cn"
@@ -41,7 +41,7 @@ public static class Providers
         "api.workbuddy.ai"
     };
     public static bool IsBuddy(string provider) => provider is CodeBuddy or WorkBuddy;
-    public static bool IsSupported(string provider) => provider is DeepSeek or Qingyan or Grok or CodeBuddy or WorkBuddy;
+    public static bool IsSupported(string provider) => provider is DeepSeek or Qingyan or Grok or CodeBuddy or WorkBuddy or DeepAi;
     public static bool IsBuddyLoginHost(string provider, string host) => provider switch
     {
         CodeBuddy => CodeBuddyLoginHosts.Contains(host), WorkBuddy => WorkBuddyLoginHosts.Contains(host), _ => false
@@ -50,7 +50,7 @@ public static class Providers
         || provider == WorkBuddy && WorkBuddyAdditionalCredentialDomains.Contains(host);
     public static string DisplayName(string provider) => provider switch
     {
-        Qingyan => "智谱清言", Grok => "Grok OAuth", CodeBuddy => "CodeBuddy（国内版）", WorkBuddy => "WorkBuddy（国际版）", _ => "DeepSeek"
+        Qingyan => "智谱清言", Grok => "Grok OAuth", CodeBuddy => "CodeBuddy（国内版）", WorkBuddy => "WorkBuddy（国际版）", DeepAi => "DeepAI Code", _ => "DeepSeek"
     };
 }
 
@@ -60,8 +60,9 @@ public sealed class Settings
     public string GrokModel { get; set; } = "grok-build";
     public string CodeBuddyModel { get; set; } = "deepseek-v4.1-flash";
     public string WorkBuddyModel { get; set; } = "deepseek-v4.1-flash";
+    public string DeepAiModel { get; set; } = "glm-5.3-flash";
     public string ProviderName => Providers.DisplayName(Provider);
-    public string Model => Provider switch { Providers.Qingyan => "qingyan-default", Providers.Grok => GrokModel, Providers.CodeBuddy => CodeBuddyModel, Providers.WorkBuddy => WorkBuddyModel, _ => "deepseek-default" };
+    public string Model => Provider switch { Providers.Qingyan => "qingyan-default", Providers.Grok => GrokModel, Providers.CodeBuddy => CodeBuddyModel, Providers.WorkBuddy => WorkBuddyModel, Providers.DeepAi => DeepAiModel, _ => "deepseek-default" };
     public int Port { get; set; } = 22217;
     public string ApiKey { get; set; } = NewKey();
     public int HourlyQuota { get; set; } = 10;
@@ -86,8 +87,21 @@ public sealed class Settings
         if (string.IsNullOrWhiteSpace(GrokModel) || GrokModel.Length > 80 || !GrokModel.StartsWith("grok-", StringComparison.Ordinal) || GrokModel.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '.'))) throw new ArgumentException("Grok 模型名格式无效。");
         foreach (var model in new[] { CodeBuddyModel, WorkBuddyModel })
             if (string.IsNullOrWhiteSpace(model) || model.Length > 160 || model.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '.' or '_' or '/' or ':'))) throw new ArgumentException("CodeBuddy / WorkBuddy 模型名格式无效。");
+        if (string.IsNullOrWhiteSpace(DeepAiModel) || DeepAiModel.Length > 160 || DeepAiModel.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '.' or '_' or '/' or ':'))) throw new ArgumentException("DeepAI Code 模型名格式无效。");
         var enabled = Accounts.Where(a => a.Enabled && a.Provider == Provider).ToList();
         if (requireAccount && enabled.Count == 0) throw new ArgumentException($"请先添加并启用一个{ProviderName}账号。");
+        if (Provider == Providers.DeepAi)
+        {
+            if (enabled.Count > 1) throw new ArgumentException("DeepAI Code 目前每次启用一个账号，请先停用其他 DeepAI Code 账号。");
+            foreach (var a in enabled)
+            {
+                if (string.IsNullOrWhiteSpace(a.Id) || a.AccessToken.Length is < 16 or > 512 || a.AccessToken.Any(c => c < 33 || c > 126))
+                    throw new ArgumentException($"账号「{a.Name}」需要有效的 DeepAI Code Api-Key（请完成浏览器登录或手动填写 Api-Key）。");
+                if (a.Login.Length > 254 || a.Login.Any(char.IsControl))
+                    throw new ArgumentException("DeepAI Code 账号信息格式无效，请重新登录或保存。");
+            }
+            return;
+        }
         if (Providers.IsBuddy(Provider))
         {
             if (enabled.Count > 1) throw new ArgumentException($"{ProviderName}目前每次启用一个账号，请先停用其他同平台账号。");
@@ -180,7 +194,7 @@ public static class LogRedactor
         foreach (var secret in secrets) line = line.Replace(secret, "[已隐藏]", StringComparison.Ordinal);
         line = System.Text.RegularExpressions.Regex.Replace(line, @"\x1B\[[0-?]*[ -/]*[@-~]", "");
         // Avoid retaining upstream authorization material not present in the saved settings.
-        if (System.Text.RegularExpressions.Regex.IsMatch(line, @"(?i)(bearer\s|access_token|refresh_token|authorization\s*[:=]|jwt_secret)")) return "[后端日志含认证字段，已隐藏整行]";
+        if (System.Text.RegularExpressions.Regex.IsMatch(line, @"(?i)(bearer\s|access_token|refresh_token|authorization\s*[:=]|api[-_]?key[""']?\s*[:=]|jwt_secret)")) return "[后端日志含认证字段，已隐藏整行]";
         return line;
     }
 }
