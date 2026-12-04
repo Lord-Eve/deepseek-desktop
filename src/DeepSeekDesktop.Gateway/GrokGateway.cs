@@ -1,17 +1,12 @@
-using System.Net;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using DeepSeekDesktop.Core;
 using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.Logging;
 
 namespace DeepSeekDesktop.Gateway;
 
-public sealed class GrokGateway : IAsyncDisposable
+public sealed class GrokGateway : ILocalGateway
 {
     private readonly Settings settings;
     private readonly HttpClient http;
@@ -28,36 +23,26 @@ public sealed class GrokGateway : IAsyncDisposable
     {
         settings.Validate();
         if (settings.Provider != Providers.Grok) throw new ArgumentException("Grok 服务需要选择 Grok 平台。");
-        this.settings = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(settings))!; this.log = log;
-        handler ??= new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = settings.ProxyUrl.Length > 0, Proxy = settings.ProxyUrl.Length > 0 ? new WebProxy(settings.ProxyUrl) : null };
-        http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(3) };
+        this.settings = settings.Clone(); this.log = log;
+        http = GatewayHttp.CreateClient(settings.ProxyUrl, TimeSpan.FromMinutes(3), handler);
         client = new(http, this.settings.Accounts.Single(a => a.Provider == Providers.Grok && a.Enabled), persist);
     }
     public async Task StartAsync(CancellationToken cancellation = default)
     {
         if (app != null) throw new InvalidOperationException("Grok 服务已启动。");
-        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [], ContentRootPath = AppContext.BaseDirectory }); builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options => { options.Listen(IPAddress.Loopback, settings.Port); options.AddServerHeader = false; options.Limits.MaxRequestBodySize = 1024 * 1024; options.Limits.MaxConcurrentConnections = 32; options.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(10); });
-        app = builder.Build(); app.Run(HandleAsync); await app.StartAsync(cancellation);
+        app = GatewayHost.BuildLoopbackServer(settings.Port, HandleAsync);
+        await app.StartAsync(cancellation);
         await client.EnsureAccessAsync(cancellation);
         ready = true; log?.Invoke("Grok 本地 API 已启动，授权已载入；真实模型权限与订阅额度请单独测试。");
     }
-    public JsonElement Status(string resource) => resource switch
-    {
-        "stats" => JsonSerializer.SerializeToElement(new { total_requests = Volatile.Read(ref total), success_requests = Volatile.Read(ref success), failed_requests = Volatile.Read(ref failed) }),
-        "status" => JsonSerializer.SerializeToElement(new { idle = state == 0 ? 1 : 0, busy = state == 1 ? 1 : 0, error = state == 2 ? 1 : 0, invalid = state == 3 ? 1 : 0 }),
-        _ => throw new ArgumentException("不支持的状态资源。")
-    };
+    public JsonElement Status(string resource) => GatewayHost.FormatSingleSlotStatus(resource, Volatile.Read(ref total), Volatile.Read(ref success), Volatile.Read(ref failed), Volatile.Read(ref state));
     private async Task HandleAsync(HttpContext context)
     {
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, lifetime.Token); cancellation.CancelAfter(TimeSpan.FromMinutes(3));
         bool acquired = false, counted = false;
         try
         {
-            byte[] supplied = Encoding.UTF8.GetBytes(context.Request.Headers.Authorization.ToString()), expected = Encoding.UTF8.GetBytes("Bearer " + settings.ApiKey);
-            if (supplied.Length != expected.Length || !CryptographicOperations.FixedTimeEquals(supplied, expected)) { await ErrorAsync(context, 401, "本地 API Key 无效。", cancellation.Token); return; }
-            if (context.Request.Headers.ContainsKey("Origin")) { await ErrorAsync(context, 403, "不允许网页跨源访问本地 API。", cancellation.Token); return; }
-            if (!ready) { await ErrorAsync(context, 503, "Grok 服务尚未就绪。", cancellation.Token); return; }
+            if (!await GatewayHost.CheckLocalAccessAsync(context, settings.ApiKey, ready, "Grok 服务尚未就绪。", "grok_error", cancellation.Token)) return;
             if (context.Request.Method == "GET" && context.Request.Path == "/v1/models") { await context.Response.WriteAsJsonAsync(new { @object = "list", data = GrokProtocol.Models.Select(id => new { id, @object = "model", owned_by = "xai-cli-preset" }).ToArray() }, cancellation.Token); return; }
             bool native = context.Request.Path == "/v1/responses";
             if (context.Request.Method != "POST" || !native && context.Request.Path != "/v1/chat/completions") { await ErrorAsync(context, 404, "不支持的接口。", cancellation.Token); return; }
@@ -68,14 +53,13 @@ public sealed class GrokGateway : IAsyncDisposable
             try { await gate.WaitAsync(cancellation.Token); acquired = true; } finally { Interlocked.Decrement(ref waiting); }
             // Conversion and replay cache access are serialized with upstream requests.
             var request = native ? GrokProtocol.Native(input) : GrokProtocol.Chat(input, client.Replay);
-            while (requests.TryPeek(out var old) && old <= DateTimeOffset.UtcNow.AddHours(-1)) requests.Dequeue();
-            if (requests.Count >= settings.HourlyQuota) { await ErrorAsync(context, 429, "已达到本机每账号每小时请求上限。", cancellation.Token); return; }
-            requests.Enqueue(DateTimeOffset.UtcNow); Interlocked.Increment(ref total); counted = true; Volatile.Write(ref state, 1);
+            if (!GatewayHost.TryConsumeHourlyQuota(requests, settings.HourlyQuota)) { await ErrorAsync(context, 429, "已达到本机每账号每小时请求上限。", cancellation.Token); return; }
+            Interlocked.Increment(ref total); counted = true; Volatile.Write(ref state, 1);
             string id = "chatcmpl-" + Guid.NewGuid().ToString("N"), model = request["model"]!.ToString(); long created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             string emittedText = "", emittedReasoning = ""; bool started = false; GrokCompletion? completed = null;
             async Task StartStream()
             {
-                if (started) return; started = true; context.Response.ContentType = "text/event-stream; charset=utf-8"; context.Response.Headers.CacheControl = "no-cache";
+                if (started) return; started = true; OpenAiSse.PrepareStreamHeaders(context);
                 if (!native) await ChunkAsync(context, id, created, model, new { role = "assistant", content = "" }, null, cancellation.Token);
             }
             await foreach (var frame in client.EventsAsync(request, cancellation.Token))
@@ -142,20 +126,14 @@ public sealed class GrokGateway : IAsyncDisposable
         }
         finally { if (acquired) gate.Release(); }
     }
-    private static async Task ChunkAsync(HttpContext context, string id, long created, string model, object delta, string? finish, CancellationToken cancellation)
-    {
-        await context.Response.WriteAsync("data: " + JsonSerializer.Serialize(new { id, @object = "chat.completion.chunk", created, model, choices = new[] { new { index = 0, delta, finish_reason = finish } } }) + "\n\n", cancellation); await context.Response.Body.FlushAsync(cancellation);
-    }
-    private static async Task ErrorAsync(HttpContext context, int status, string message, CancellationToken cancellation)
-    {
-        var error = new { error = new { message, type = "grok_error", code = status } };
-        if (context.Response.HasStarted) { await context.Response.WriteAsync("data: " + JsonSerializer.Serialize(error) + "\n\n", cancellation); await context.Response.Body.FlushAsync(cancellation); }
-        else { context.Response.StatusCode = status; await context.Response.WriteAsJsonAsync(error, cancellation); }
-    }
+    private static Task ChunkAsync(HttpContext context, string id, long created, string model, object delta, string? finish, CancellationToken cancellation) =>
+        OpenAiSse.WriteChatChunkAsync(context, id, created, model, delta, finish, cancellation);
+    private static Task ErrorAsync(HttpContext context, int status, string message, CancellationToken cancellation) =>
+        OpenAiSse.WriteErrorAsync(context, status, "grok_error", message, cancellation);
     public async ValueTask DisposeAsync()
     {
         ready = false; lifetime.Cancel();
-        if (app != null) { using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5)); try { await app.StopAsync(timeout.Token); } finally { await app.DisposeAsync(); app = null; } }
-        client.Replay.Clear(); http.Dispose();
+        try { await GatewayHost.StopServerAsync(app); }
+        finally { app = null; client.Replay.Clear(); http.Dispose(); }
     }
 }

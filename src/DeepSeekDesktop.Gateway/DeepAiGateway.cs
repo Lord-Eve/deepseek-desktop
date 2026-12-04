@@ -1,17 +1,12 @@
-using System.Net;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using DeepSeekDesktop.Core;
 using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.Logging;
 
 namespace DeepSeekDesktop.Gateway;
 
-public sealed class DeepAiGateway : IAsyncDisposable
+public sealed class DeepAiGateway : ILocalGateway
 {
     private readonly Settings settings;
     private readonly HttpClient http;
@@ -31,32 +26,20 @@ public sealed class DeepAiGateway : IAsyncDisposable
     {
         settings.Validate();
         if (settings.Provider != Providers.DeepAi) throw new ArgumentException("DeepAI Code 服务需要选择 DeepAI Code 平台。");
-        this.settings = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(settings))!;
+        this.settings = settings.Clone();
         this.log = log;
         this.requestTimeout = requestTimeout ?? TimeSpan.FromMinutes(3);
         this.queueTimeout = queueTimeout ?? TimeSpan.FromMinutes(3);
         if (this.requestTimeout <= TimeSpan.Zero || this.requestTimeout.TotalMilliseconds > uint.MaxValue - 1 || this.queueTimeout <= TimeSpan.Zero || this.queueTimeout.TotalMilliseconds > uint.MaxValue - 1)
             throw new ArgumentOutOfRangeException(nameof(requestTimeout), "请求和排队超时必须为有效的正时间。");
-        handler ??= new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = settings.ProxyUrl.Length > 0, Proxy = settings.ProxyUrl.Length > 0 ? new WebProxy(settings.ProxyUrl) : null };
-        http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(3) };
+        http = GatewayHttp.CreateClient(settings.ProxyUrl, TimeSpan.FromMinutes(3), handler);
         client = new(http, this.settings.Accounts.Single(a => a.Provider == Providers.DeepAi && a.Enabled), product, machineFingerprint);
     }
 
     public async Task StartAsync(CancellationToken cancellation = default)
     {
         if (app != null || lifetime.IsCancellationRequested) throw new InvalidOperationException("DeepAI Code 服务已启动或已停止，请重新创建服务。");
-        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [], ContentRootPath = AppContext.BaseDirectory });
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options =>
-        {
-            options.Listen(IPAddress.Loopback, settings.Port);
-            options.AddServerHeader = false;
-            options.Limits.MaxRequestBodySize = 1024 * 1024;
-            options.Limits.MaxConcurrentConnections = 32;
-            options.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(10);
-        });
-        app = builder.Build();
-        app.Run(HandleAsync);
+        app = GatewayHost.BuildLoopbackServer(settings.Port, HandleAsync);
         try
         {
             await app.StartAsync(cancellation);
@@ -70,13 +53,7 @@ public sealed class DeepAiGateway : IAsyncDisposable
         catch { await DisposeAsync(); throw; }
     }
 
-    public JsonElement Status(string resource) => resource switch
-    {
-        "stats" => JsonSerializer.SerializeToElement(new { total_requests = Volatile.Read(ref total), success_requests = Volatile.Read(ref success), failed_requests = Volatile.Read(ref failed) }),
-        "status" => JsonSerializer.SerializeToElement(new { idle = state == 0 ? 1 : 0, busy = state == 1 ? 1 : 0, error = state == 2 ? 1 : 0, invalid = state == 3 ? 1 : 0 }),
-        _ => throw new ArgumentException("不支持的状态资源。")
-    };
-
+    public JsonElement Status(string resource) => GatewayHost.FormatSingleSlotStatus(resource, Volatile.Read(ref total), Volatile.Read(ref success), Volatile.Read(ref failed), Volatile.Read(ref state));
     public Task<DeepAiBalance> BalanceAsync(CancellationToken cancellation = default) => client.FetchBalanceAsync(cancellation);
 
     private async Task HandleAsync(HttpContext context)
@@ -86,23 +63,7 @@ public sealed class DeepAiGateway : IAsyncDisposable
         bool acquired = false, counted = false;
         try
         {
-            byte[] supplied = Encoding.UTF8.GetBytes(context.Request.Headers.Authorization.ToString());
-            byte[] expected = Encoding.UTF8.GetBytes("Bearer " + settings.ApiKey);
-            if (supplied.Length != expected.Length || !CryptographicOperations.FixedTimeEquals(supplied, expected))
-            {
-                await ErrorAsync(context, 401, "本地 API Key 无效。", cancellation.Token);
-                return;
-            }
-            if (context.Request.Headers.ContainsKey("Origin"))
-            {
-                await ErrorAsync(context, 403, "不允许网页跨源访问本地 API。", cancellation.Token);
-                return;
-            }
-            if (!ready)
-            {
-                await ErrorAsync(context, 503, "DeepAI Code 服务尚未就绪。", cancellation.Token);
-                return;
-            }
+            if (!await GatewayHost.CheckLocalAccessAsync(context, settings.ApiKey, ready, "DeepAI Code 服务尚未就绪。", "deepai_error", cancellation.Token)) return;
             if (context.Request.Method == "GET" && context.Request.Path == "/v1/models")
             {
                 await context.Response.WriteAsJsonAsync(new
@@ -159,13 +120,11 @@ public sealed class DeepAiGateway : IAsyncDisposable
                 await ErrorAsync(context, 503, "DeepAI Code 授权已失效，请停止服务并重新登录或更新 Api-Key。", cancellation.Token);
                 return;
             }
-            while (requests.TryPeek(out var old) && old <= DateTimeOffset.UtcNow.AddHours(-1)) requests.Dequeue();
-            if (requests.Count >= settings.HourlyQuota)
+            if (!GatewayHost.TryConsumeHourlyQuota(requests, settings.HourlyQuota))
             {
                 await ErrorAsync(context, 429, "已达到本机每账号每小时请求上限。", cancellation.Token);
                 return;
             }
-            requests.Enqueue(DateTimeOffset.UtcNow);
             Interlocked.Increment(ref total);
             counted = true;
             Volatile.Write(ref state, 1);
@@ -190,10 +149,9 @@ public sealed class DeepAiGateway : IAsyncDisposable
                 DeepAiProtocol.ValidateNativeResponse(request, completedResponse, frames);
                 if (stream)
                 {
-                    context.Response.ContentType = "text/event-stream; charset=utf-8";
-                    context.Response.Headers.CacheControl = "no-cache";
+                    OpenAiSse.PrepareStreamHeaders(context);
                     foreach (var frame in frames!)
-                        await SseAsync(context, frame, cancellation.Token, frame["type"]?.ToString());
+                        await OpenAiSse.WriteFrameAsync(context, frame, cancellation.Token, frame["type"]?.ToString());
                 }
                 else
                 {
@@ -202,7 +160,7 @@ public sealed class DeepAiGateway : IAsyncDisposable
             }
             else
             {
-                string id = Guid.NewGuid().ToString("N"), model = request["model"]!.ToString();
+                string id = Guid.NewGuid().ToString("N"), completionId = "chatcmpl-" + id, model = request["model"]!.ToString();
                 long created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 var result = new DeepAiResult();
                 bool started = false;
@@ -210,48 +168,29 @@ public sealed class DeepAiGateway : IAsyncDisposable
                 {
                     if (started) return;
                     started = true;
-                    context.Response.ContentType = "text/event-stream; charset=utf-8";
-                    context.Response.Headers.CacheControl = "no-cache";
-                    if (!responses) await ChunkAsync(context, id, created, model, new { role = "assistant", content = "" }, null, cancellation.Token);
+                    OpenAiSse.PrepareStreamHeaders(context);
+                    if (!responses) await OpenAiSse.WriteChatChunkAsync(context, completionId, created, model, new { role = "assistant", content = "" }, null, cancellation.Token);
                 }
                 await foreach (var frame in client.ChatEventsAsync(request, cancellation.Token))
                 {
                     var delta = result.Add(frame);
                     if (!stream || responses || delta.Text.Length == 0 && delta.Reasoning.Length == 0) continue;
                     await StartStream();
-                    if (delta.Text.Length > 0) await ChunkAsync(context, id, created, model, new { content = delta.Text }, null, cancellation.Token);
-                    if (delta.Reasoning.Length > 0) await ChunkAsync(context, id, created, model, new { reasoning_content = delta.Reasoning }, null, cancellation.Token);
+                    if (delta.Text.Length > 0) await OpenAiSse.WriteChatChunkAsync(context, completionId, created, model, new { content = delta.Text }, null, cancellation.Token);
+                    if (delta.Reasoning.Length > 0) await OpenAiSse.WriteChatChunkAsync(context, completionId, created, model, new { reasoning_content = delta.Reasoning }, null, cancellation.Token);
                 }
                 var reply = result.Complete(request);
                 if (responses)
                 {
                     var response = DeepAiProtocol.Response(reply, id, model, created);
                     response["parallel_tool_calls"] = request["parallel_tool_calls"]?.DeepClone() ?? JsonValue.Create(true);
-                    if (stream) { await StartStream(); await ResponsesStreamAsync(context, response, cancellation.Token); }
+                    if (stream) { await StartStream(); await OpenAiSse.WriteSynthesizedResponsesStreamAsync(context, response, cancellation.Token); }
                     else await context.Response.WriteAsJsonAsync(response, cancellation.Token);
-                }
-                else if (stream)
-                {
-                    await StartStream();
-                    for (int i = 0; i < reply.Calls.Count; i++)
-                    {
-                        var call = reply.Calls[i];
-                        await ChunkAsync(context, id, created, model, new { tool_calls = new[] { new { index = i, id = call.Id, type = "function", function = new { name = call.Name, arguments = call.Arguments } } } }, null, cancellation.Token);
-                    }
-                    await ChunkAsync(context, id, created, model, new { }, reply.FinishReason, cancellation.Token);
-                    if (input.TryGetProperty("stream_options", out var options) && options.ValueKind == JsonValueKind.Object && options.TryGetProperty("include_usage", out var include) && include.ValueKind == JsonValueKind.True && reply.Usage != null)
-                        await SseAsync(context, new JsonObject { ["id"] = "chatcmpl-" + id, ["object"] = "chat.completion.chunk", ["created"] = created, ["model"] = model, ["choices"] = new JsonArray(), ["usage"] = reply.Usage.DeepClone() }, cancellation.Token);
-                    await context.Response.WriteAsync("data: [DONE]\n\n", cancellation.Token);
-                    await context.Response.Body.FlushAsync(cancellation.Token);
                 }
                 else
                 {
-                    var message = new JsonObject { ["role"] = "assistant", ["content"] = reply.Text.Length == 0 && reply.Calls.Count > 0 ? null : JsonValue.Create(reply.Text), ["reasoning_content"] = reply.Reasoning };
-                    if (reply.Calls.Count > 0)
-                        message["tool_calls"] = new JsonArray(reply.Calls.Select(c => (JsonNode)new JsonObject { ["id"] = c.Id, ["type"] = "function", ["function"] = new JsonObject { ["name"] = c.Name, ["arguments"] = c.Arguments } }).ToArray());
-                    var response = new JsonObject { ["id"] = "chatcmpl-" + id, ["object"] = "chat.completion", ["created"] = created, ["model"] = model, ["choices"] = new JsonArray(new JsonObject { ["index"] = 0, ["message"] = message, ["finish_reason"] = reply.FinishReason }) };
-                    if (reply.Usage != null) response["usage"] = reply.Usage.DeepClone();
-                    await context.Response.WriteAsJsonAsync(response, cancellation.Token);
+                    var calls = reply.Calls.Select(c => (c.Id, c.Name, c.Arguments)).ToArray();
+                    await OpenAiSse.WriteCompletedChatAsync(context, input, stream, StartStream, completionId, created, model, reply.Text, reply.Reasoning, calls, reply.FinishReason, reply.Usage, cancellation.Token);
                 }
             }
             Interlocked.Increment(ref success);
@@ -288,87 +227,14 @@ public sealed class DeepAiGateway : IAsyncDisposable
         finally { if (acquired) gate.Release(); }
     }
 
-    private static async Task ChunkAsync(HttpContext context, string id, long created, string model, object delta, string? finish, CancellationToken cancellation)
-        => await SseAsync(context, JsonSerializer.SerializeToNode(new { id = "chatcmpl-" + id, @object = "chat.completion.chunk", created, model, choices = new[] { new { index = 0, delta, finish_reason = finish } } })!.AsObject(), cancellation);
-
-    private static async Task SseAsync(HttpContext context, JsonObject frame, CancellationToken cancellation, string? eventName = null)
-    {
-        await context.Response.WriteAsync((eventName == null ? "" : "event: " + eventName + "\n") + "data: " + frame.ToJsonString() + "\n\n", cancellation);
-        await context.Response.Body.FlushAsync(cancellation);
-    }
-
-    private static async Task ResponsesStreamAsync(HttpContext context, JsonObject response, CancellationToken cancellation)
-    {
-        int sequence = 0;
-        async Task Emit(string type, JsonObject body) { body["type"] = type; body["sequence_number"] = sequence++; await SseAsync(context, body, cancellation, type); }
-        var initial = (JsonObject)response.DeepClone();
-        initial["status"] = "in_progress";
-        initial["output"] = new JsonArray();
-        initial["usage"] = null;
-        initial["incomplete_details"] = null;
-        await Emit("response.created", new JsonObject { ["response"] = initial.DeepClone() });
-        await Emit("response.in_progress", new JsonObject { ["response"] = initial.DeepClone() });
-        var output = response["output"]!.AsArray();
-        for (int i = 0; i < output.Count; i++)
-        {
-            var item = output[i]!.AsObject();
-            string itemId = item["id"]!.ToString(), type = item["type"]!.ToString();
-            var pending = (JsonObject)item.DeepClone();
-            if (type == "message") { pending["status"] = "in_progress"; pending["content"] = new JsonArray(); }
-            if (type == "function_call") { pending["status"] = "in_progress"; pending["arguments"] = ""; }
-            if (type == "reasoning") pending["summary"] = new JsonArray();
-            await Emit("response.output_item.added", new JsonObject { ["output_index"] = i, ["item"] = pending });
-            if (type == "message")
-            {
-                var part = item["content"]![0]!.AsObject();
-                await Emit("response.content_part.added", new JsonObject { ["item_id"] = itemId, ["output_index"] = i, ["content_index"] = 0, ["part"] = new JsonObject { ["type"] = "output_text", ["text"] = "", ["annotations"] = new JsonArray(), ["logprobs"] = new JsonArray() } });
-                await Emit("response.output_text.delta", new JsonObject { ["item_id"] = itemId, ["output_index"] = i, ["content_index"] = 0, ["delta"] = part["text"]!.DeepClone(), ["logprobs"] = new JsonArray() });
-                await Emit("response.output_text.done", new JsonObject { ["item_id"] = itemId, ["output_index"] = i, ["content_index"] = 0, ["text"] = part["text"]!.DeepClone(), ["logprobs"] = new JsonArray() });
-                await Emit("response.content_part.done", new JsonObject { ["item_id"] = itemId, ["output_index"] = i, ["content_index"] = 0, ["part"] = part.DeepClone() });
-            }
-            if (type == "function_call")
-            {
-                await Emit("response.function_call_arguments.delta", new JsonObject { ["item_id"] = itemId, ["output_index"] = i, ["delta"] = item["arguments"]!.DeepClone() });
-                await Emit("response.function_call_arguments.done", new JsonObject { ["item_id"] = itemId, ["output_index"] = i, ["arguments"] = item["arguments"]!.DeepClone() });
-            }
-            if (type == "reasoning")
-            {
-                var part = item["summary"]![0]!.AsObject();
-                await Emit("response.reasoning_summary_part.added", new JsonObject { ["item_id"] = itemId, ["output_index"] = i, ["summary_index"] = 0, ["part"] = new JsonObject { ["type"] = "summary_text", ["text"] = "" } });
-                await Emit("response.reasoning_summary_text.delta", new JsonObject { ["item_id"] = itemId, ["output_index"] = i, ["summary_index"] = 0, ["delta"] = part["text"]!.DeepClone() });
-                await Emit("response.reasoning_summary_text.done", new JsonObject { ["item_id"] = itemId, ["output_index"] = i, ["summary_index"] = 0, ["text"] = part["text"]!.DeepClone() });
-                await Emit("response.reasoning_summary_part.done", new JsonObject { ["item_id"] = itemId, ["output_index"] = i, ["summary_index"] = 0, ["part"] = part.DeepClone() });
-            }
-            await Emit("response.output_item.done", new JsonObject { ["output_index"] = i, ["item"] = item.DeepClone() });
-        }
-        await Emit(response["status"]?.ToString() == "incomplete" ? "response.incomplete" : "response.completed", new JsonObject { ["response"] = response.DeepClone() });
-    }
-
-    private static async Task ErrorAsync(HttpContext context, int status, string message, CancellationToken cancellation)
-    {
-        var error = new { error = new { message, type = "deepai_error", code = status } };
-        if (context.Response.HasStarted)
-        {
-            await context.Response.WriteAsync("data: " + JsonSerializer.Serialize(error) + "\n\n", cancellation);
-            await context.Response.Body.FlushAsync(cancellation);
-        }
-        else
-        {
-            context.Response.StatusCode = status;
-            await context.Response.WriteAsJsonAsync(error, cancellation);
-        }
-    }
+    private static Task ErrorAsync(HttpContext context, int status, string message, CancellationToken cancellation) =>
+        OpenAiSse.WriteErrorAsync(context, status, "deepai_error", message, cancellation);
 
     public async ValueTask DisposeAsync()
     {
         ready = false;
         lifetime.Cancel();
-        if (app != null)
-        {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            try { await app.StopAsync(timeout.Token); }
-            finally { await app.DisposeAsync(); app = null; }
-        }
-        http.Dispose();
+        try { await GatewayHost.StopServerAsync(app); }
+        finally { app = null; http.Dispose(); }
     }
 }

@@ -1,6 +1,8 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace DeepSeekDesktop.Core;
 
@@ -76,6 +78,7 @@ public sealed class Settings
     public bool? ServiceDesired { get; set; }
     public string BaseUrl => $"http://127.0.0.1:{Port}/v1";
     public static string NewKey() => "sk-local-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+    public Settings Clone() => JsonSerializer.Deserialize(JsonSerializer.Serialize(this, SettingsJsonContext.Default.Settings), SettingsJsonContext.Default.Settings)!;
 
     public void Validate(bool requireAccount = true)
     {
@@ -179,7 +182,7 @@ public static class AdminToken
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var head = B64(Encoding.UTF8.GetBytes("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"));
-        var body = B64(JsonSerializer.SerializeToUtf8Bytes(new { sub = "admin", iat = now, exp = now + 3600 }));
+        var body = B64(Encoding.UTF8.GetBytes( string.Create(CultureInfo.InvariantCulture, $"{{\"sub\":\"admin\",\"iat\":{now},\"exp\":{now + 3600}}}")));
         var message = head + "." + body;
         return message + "." + B64(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(message)));
     }
@@ -198,3 +201,6 @@ public static class LogRedactor
         return line;
     }
 }
+
+[JsonSerializable(typeof(Settings))]
+public partial class SettingsJsonContext : JsonSerializerContext;

@@ -1,16 +1,12 @@
-using System.Net;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using DeepSeekDesktop.Core;
 using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.Logging;
 
 namespace DeepSeekDesktop.Gateway;
 
-public sealed class QingyanGateway : IAsyncDisposable
+public sealed class QingyanGateway : ILocalGateway
 {
     private sealed class Slot(QingyanClient client)
     {
@@ -41,28 +37,16 @@ public sealed class QingyanGateway : IAsyncDisposable
     public QingyanGateway(Settings settings, Action<string, string>? rotated = null, Action<string>? log = null, HttpMessageHandler? handler = null)
     {
         settings.Validate();
-        this.settings = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(settings))!;
+        this.settings = settings.Clone();
         this.log = log;
-        handler ??= new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = settings.ProxyUrl.Length > 0, Proxy = settings.ProxyUrl.Length > 0 ? new WebProxy(settings.ProxyUrl) : null };
-        http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(3), MaxResponseContentBufferSize = 4 * 1024 * 1024 };
+        http = GatewayHttp.CreateClient(settings.ProxyUrl, TimeSpan.FromMinutes(3), handler, 4 * 1024 * 1024);
         slots = this.settings.Accounts.Where(a => a.Enabled && a.Provider == Providers.Qingyan).Select(a => new Slot(new QingyanClient(http, a, rotated))).ToList();
     }
 
     public async Task StartAsync(CancellationToken cancellation = default)
     {
         if (app != null) throw new InvalidOperationException("清言服务已启动。");
-        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [], ContentRootPath = AppContext.BaseDirectory });
-        builder.Logging.ClearProviders(); // Never log request bodies, auth headers or upstream credentials.
-        builder.WebHost.ConfigureKestrel(options =>
-        {
-            options.Listen(IPAddress.Loopback, settings.Port);
-            options.AddServerHeader = false;
-            options.Limits.MaxRequestBodySize = 1024 * 1024;
-            options.Limits.MaxConcurrentConnections = 32;
-            options.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(10);
-        });
-        app = builder.Build();
-        app.Run(HandleAsync);
+        app = GatewayHost.BuildLoopbackServer(settings.Port, HandleAsync);
         await app.StartAsync(cancellation);
         // Bind the local port before any credential is transmitted. Startup validates tokens, sends no chat.
         foreach (var slot in slots)
@@ -75,19 +59,15 @@ public sealed class QingyanGateway : IAsyncDisposable
         log?.Invoke($"清言本地 API 已启动：{settings.BaseUrl}");
     }
 
-    public JsonElement Status(string resource) => resource switch
-    {
-        "stats" => JsonSerializer.SerializeToElement(new { total_requests = Volatile.Read(ref total), success_requests = Volatile.Read(ref success), failed_requests = Volatile.Read(ref failed) }),
-        "status" => JsonSerializer.SerializeToElement(new { idle = slots.Count(s => Volatile.Read(ref s.State) == 0), busy = slots.Count(s => Volatile.Read(ref s.State) == 1), error = slots.Count(s => Volatile.Read(ref s.State) == 2), invalid = slots.Count(s => Volatile.Read(ref s.State) == 3) }),
-        _ => throw new ArgumentException("不支持的状态资源。")
-    };
-
-    private bool Authorized(HttpContext context)
-    {
-        var supplied = Encoding.UTF8.GetBytes(context.Request.Headers.Authorization.ToString());
-        var expected = Encoding.UTF8.GetBytes("Bearer " + settings.ApiKey);
-        return supplied.Length == expected.Length && CryptographicOperations.FixedTimeEquals(supplied, expected);
-    }
+    public JsonElement Status(string resource) => GatewayHost.FormatStatus(
+        resource,
+        Volatile.Read(ref total),
+        Volatile.Read(ref success),
+        Volatile.Read(ref failed),
+        slots.Count(s => Volatile.Read(ref s.State) == 0),
+        slots.Count(s => Volatile.Read(ref s.State) == 1),
+        slots.Count(s => Volatile.Read(ref s.State) == 2),
+        slots.Count(s => Volatile.Read(ref s.State) == 3));
 
     private async Task HandleAsync(HttpContext context)
     {
@@ -98,10 +78,7 @@ public sealed class QingyanGateway : IAsyncDisposable
         QingyanTurn? turn = null;
         try
         {
-            if (!Authorized(context)) { await ErrorAsync(context, 401, "本地 API Key 无效。", cancellation.Token); return; }
-            // No CORS middleware and no public administrative routes.
-            if (context.Request.Headers.ContainsKey("Origin")) { await ErrorAsync(context, 403, "不允许网页跨源访问本地 API。", cancellation.Token); return; }
-            if (!ready) { await ErrorAsync(context, 503, "清言登录态正在校验，请稍候。", cancellation.Token); return; }
+            if (!await GatewayHost.CheckLocalAccessAsync(context, settings.ApiKey, ready, "清言登录态正在校验，请稍候。", "qingyan_error", cancellation.Token)) return;
             if (context.Request.Method == "GET" && context.Request.Path == "/v1/models")
             {
                 await context.Response.WriteAsJsonAsync(new { @object = "list", data = new[] { new { id = "qingyan-default", @object = "model", owned_by = "qingyan-web" } } }, cancellation.Token); return;
@@ -180,8 +157,7 @@ public sealed class QingyanGateway : IAsyncDisposable
             {
                 if (started) return;
                 started = true;
-                context.Response.ContentType = "text/event-stream; charset=utf-8";
-                context.Response.Headers.CacheControl = "no-cache";
+                OpenAiSse.PrepareStreamHeaders(context);
                 await ChunkAsync(context, id, created, new { role = "assistant", content = "" }, null, cancellation.Token);
             }
             for (int attempt = 0; ; attempt++)
@@ -300,22 +276,11 @@ public sealed class QingyanGateway : IAsyncDisposable
 
     public static string ParsePrompt(JsonElement input) => QingyanTools.Prepare(input).Prompt;
 
-    private static async Task ChunkAsync(HttpContext context, string id, long created, object delta, string? finish, CancellationToken cancellation)
-    {
-        await context.Response.WriteAsync("data: " + JsonSerializer.Serialize(new { id, @object = "chat.completion.chunk", created, model = "qingyan-default", choices = new[] { new { index = 0, delta, finish_reason = finish } } }) + "\n\n", cancellation);
-        await context.Response.Body.FlushAsync(cancellation);
-    }
+    private static Task ChunkAsync(HttpContext context, string id, long created, object delta, string? finish, CancellationToken cancellation) =>
+        OpenAiSse.WriteChatChunkAsync(context, id, created, "qingyan-default", delta, finish, cancellation);
 
-    private static async Task ErrorAsync(HttpContext context, int status, string message, CancellationToken cancellation)
-    {
-        var body = new { error = new { message, type = "qingyan_error", code = status } };
-        if (context.Response.HasStarted)
-        {
-            await context.Response.WriteAsync("data: " + JsonSerializer.Serialize(body) + "\n\n", cancellation);
-            await context.Response.Body.FlushAsync(cancellation);
-        }
-        else { context.Response.StatusCode = status; await context.Response.WriteAsJsonAsync(body, cancellation); }
-    }
+    private static Task ErrorAsync(HttpContext context, int status, string message, CancellationToken cancellation) =>
+        OpenAiSse.WriteErrorAsync(context, status, "qingyan_error", message, cancellation);
 
     public async ValueTask DisposeAsync()
     {
@@ -324,12 +289,7 @@ public sealed class QingyanGateway : IAsyncDisposable
         lock (kept) { leftovers = kept.Values.ToArray(); kept.Clear(); }
         // Best effort: remove kept web conversations before the HTTP client goes away.
         if (leftovers.Length > 0) await Task.WhenAll(leftovers.Select(k => k.Slot.Client.DeleteAsync(k.Conversation, 3)));
-        if (app != null)
-        {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            try { await app.StopAsync(timeout.Token); }
-            finally { await app.DisposeAsync(); app = null; http.Dispose(); }
-        }
-        else http.Dispose();
+        try { await GatewayHost.StopServerAsync(app); }
+        finally { app = null; http.Dispose(); }
     }
 }

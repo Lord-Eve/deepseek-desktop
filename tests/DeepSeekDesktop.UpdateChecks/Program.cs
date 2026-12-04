@@ -94,7 +94,7 @@ try
     File.WriteAllText(Path.Combine(liveInstall, UpdatePackage.Executable), "old-fixture");
     using var parent = Process.Start(new ProcessStartInfo("cmd.exe", "/c ping -n 30 127.0.0.1 >nul") { UseShellExecute = false, CreateNoWindow = true })!;
     var plan = new UpdatePlan(parent.Id, parent.StartTime.ToUniversalTime().Ticks, liveInstall, liveSession, "0.4.0", false);
-    string planFile = Path.Combine(liveSession, "plan.json"); File.WriteAllText(planFile, JsonSerializer.Serialize(plan));
+    string planFile = Path.Combine(liveSession, "plan.json"); File.WriteAllText(planFile, JsonSerializer.Serialize(plan, UpdatePlanJsonContext.Default.UpdatePlan));
     var helperInfo = new ProcessStartInfo(Path.Combine(liveSession, UpdatePackage.Updater)) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = liveSession };
     helperInfo.ArgumentList.Add(planFile);
     using var helper = Process.Start(helperInfo)!;

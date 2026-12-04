@@ -1,6 +1,6 @@
 # 应用图标
 
-`deepseek-whale-girl.png` 为内置 imagegen 工具生成的透明 PNG；`deepseek-whale-girl.ico` 从该图转换，包含 16、20、24、32、40、48、64、128、256 像素尺寸，供 EXE、WPF 窗口和系统托盘使用。
+`deepseek-whale-girl.png` 为内置 imagegen 工具生成的透明 PNG（已等比缩放至 256×256 以控制安装包与资源体积）；`deepseek-whale-girl.ico` 从原图转换，包含 16、20、24、32、40、48、64、128、256 像素尺寸，供 EXE、WPF 窗口和系统托盘使用。
 
 该插画是本项目的鲸鱼娘头像，并非 DeepSeek 官方角色立绘。原始透明像素保留在 PNG 中，ICO 仅进行尺寸转换和格式编码。
 

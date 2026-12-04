@@ -2,16 +2,17 @@
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $fixturePath = $null
+$updaterOutput = $null
 Push-Location $repoRoot
 try {
     if ($env:OS -ne 'Windows_NT') { throw 'Build this package on Windows.' }
     $version = ([xml](Get-Content 'src/DeepSeekDesktop/DeepSeekDesktop.csproj' -Raw)).Project.PropertyGroup.Version | Where-Object { $_ }
     if ($ExpectedVersion -and $ExpectedVersion -ne $version) { throw 'Tag and project version do not match.' }
     if (!(Select-String -Path CHANGELOG.md -Pattern ('^## ' + [regex]::Escape($version) + ' '))) { throw 'Missing changelog section for this version.' }
-    if (!(Test-Path ('docs/releases/v' + $version + '.md'))) { throw 'Missing release notes for this version.' }
+    if ((Test-Path 'docs/releases') -and !(Test-Path ('docs/releases/v' + $version + '.md'))) { throw 'Missing release notes for this version.' }
     & (Join-Path $PSScriptRoot 'prepare-engine.ps1')
-    # Local packaging may reuse checks already completed for the current changes. CI never skips checks.
-    if (!$SkipValidatedChecks) {
+    # Local packaging may reuse checks already completed for the current changes. Extracted Corresponding Source omits test suites; CI never skips checks.
+    if (!$SkipValidatedChecks -and (Test-Path 'tests/DeepSeekDesktop.Checks/DeepSeekDesktop.Checks.csproj')) {
         if (!(Get-Command python -ErrorAction SilentlyContinue)) { throw 'Python 3.11+ is required for protocol checks.' }
         $fixturePath = Join-Path ([IO.Path]::GetTempPath()) ('deepseek-fixture-' + [Guid]::NewGuid().ToString('N') + '.toml')
         dotnet run --project tests/DeepSeekDesktop.Checks -c Release -- --fixture $fixturePath
@@ -40,7 +41,7 @@ try {
     if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($outputDir)) -ne [IO.Path]::GetFullPath((Join-Path $repoRoot 'dist'))) { throw 'Package output must stay in this workspace dist directory.' }
     if ((Test-Path $outputDir) -and ((Get-Item -LiteralPath $outputDir).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Package output cannot be a directory link.' }
     if (Test-Path $outputDir) { Remove-Item $outputDir -Recurse -Force }
-    dotnet publish src/DeepSeekDesktop/DeepSeekDesktop.csproj -c Release -r win-x64 -p:SelfContained=true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true --disable-build-servers -m:1 -o $outputDir
+    dotnet publish src/DeepSeekDesktop/DeepSeekDesktop.csproj -c Release -r win-x64 -p:SelfContained=true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebuggerSupport=false -p:EnableUnsafeBinaryFormatterSerialization=false -p:MetadataUpdaterSupport=false --disable-build-servers -m:1 -o $outputDir
     if ($LASTEXITCODE -ne 0) { throw 'Desktop publish failed.' }
     $publishedVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $outputDir 'DeepSeekDesktop.exe'))
     if ($publishedVersion.ProductVersion.Split('+')[0] -ne $version -or $publishedVersion.FileVersion -ne ($version + '.0')) {
@@ -49,7 +50,7 @@ try {
     $updaterVersion = ([xml](Get-Content 'src/DeepSeekDesktop.Updater/DeepSeekDesktop.Updater.csproj' -Raw)).Project.PropertyGroup.Version
     if ($updaterVersion -ne $version) { throw 'Updater and desktop version do not match.' }
     $updaterOutput = Join-Path $repoRoot 'artifacts/updater'
-    dotnet publish src/DeepSeekDesktop.Updater/DeepSeekDesktop.Updater.csproj -c Release -r win-x64 -p:SelfContained=true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true --disable-build-servers -m:1 -o $updaterOutput
+    dotnet publish src/DeepSeekDesktop.Updater/DeepSeekDesktop.Updater.csproj -c Release -r win-x64 -p:SelfContained=true -p:PublishSingleFile=true -p:PublishTrimmed=true -p:TrimMode=full -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:InvariantGlobalization=true -p:DebuggerSupport=false -p:EventSourceSupport=false -p:EnableUnsafeBinaryFormatterSerialization=false -p:HttpActivityPropagationSupport=false -p:MetadataUpdaterSupport=false -p:UseSystemResourceKeys=true --disable-build-servers -m:1 -o $updaterOutput
     if ($LASTEXITCODE -ne 0) { throw 'Updater publish failed.' }
     Copy-Item (Join-Path $updaterOutput 'DeepSeekDesktop.Updater.exe') $outputDir
     New-Item (Join-Path $outputDir 'engine') -ItemType Directory -Force | Out-Null
@@ -57,10 +58,10 @@ try {
     Copy-Item README.md,LICENSE,THIRD-PARTY-NOTICES.md,CHANGELOG.md $outputDir
     Copy-Item vendor/engine-lock.json (Join-Path $outputDir 'engine-lock.json')
     Get-ChildItem $outputDir -Filter '*.pdb' | Remove-Item
+    # Convey GPL-3.0 Corresponding Source (application source, build scripts, and locked engine archive) without bundling test harnesses or CI/agent metadata.
     $sourceDir = Join-Path $outputDir 'source'
     New-Item $sourceDir -ItemType Directory -Force | Out-Null
-    $sourceRoots = @('src', 'tests', 'tools', '.github', 'vendor', 'docs')
-    foreach ($sourceRoot in $sourceRoots) {
+    foreach ($sourceRoot in @('src', 'tools', 'vendor')) {
         if (!(Test-Path $sourceRoot)) { continue }
         Get-ChildItem $sourceRoot -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/](bin|obj|__pycache__)[\\/]' -and $_.Extension -notin @('.zip', '.pyc', '.pdb') } | ForEach-Object {
             $relative = $_.FullName.Substring($repoRoot.Length + 1)
@@ -69,7 +70,12 @@ try {
             Copy-Item $_.FullName $target
         }
     }
-    Copy-Item README.md,LICENSE,THIRD-PARTY-NOTICES.md,CHANGELOG.md,global.json,.gitignore,.gitattributes,.editorconfig,AGENTS.md $sourceDir
+    Copy-Item README.md,LICENSE,THIRD-PARTY-NOTICES.md,CHANGELOG.md,global.json $sourceDir
+    $releaseNote = 'docs/releases/v' + $version + '.md'
+    if (Test-Path $releaseNote) {
+        New-Item (Join-Path $sourceDir 'docs/releases') -ItemType Directory -Force | Out-Null
+        Copy-Item $releaseNote (Join-Path $sourceDir $releaseNote)
+    }
     $nugetRoot = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE '.nuget/packages' }
     $noticesDir = Join-Path $outputDir 'runtime-notices'
     New-Item $noticesDir -ItemType Directory -Force | Out-Null
@@ -88,5 +94,6 @@ try {
     Write-Host ('Package: ' + $zipPath)
 } finally {
     if ($fixturePath -and (Test-Path $fixturePath)) { Remove-Item $fixturePath -Force }
+    if ($updaterOutput -and (Test-Path $updaterOutput)) { Remove-Item $updaterOutput -Recurse -Force }
     Pop-Location
 }
