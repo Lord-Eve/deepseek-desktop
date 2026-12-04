@@ -26,7 +26,7 @@
 
     <!-- 1. Integrated Fluent TitleBar -->
     <Border Grid.Row="0" Background="{DynamicResource EpChromeBg}" BorderBrush="{DynamicResource EpBorder}" BorderThickness="0,0,0,1">
-      <ui:TitleBar Title="" ButtonsForeground="{DynamicResource EpSecondary}" ShowMaximize="True" ShowMinimize="True" ShowClose="True">
+      <ui:TitleBar x:Name="WindowTitleBar" Title="" ButtonsForeground="{DynamicResource EpSecondary}" ShowMaximize="True" ShowMinimize="True" ShowClose="True">
         <ui:TitleBar.Header>
           <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
             <Image Source="Assets/eveproxy.png" Width="20" Height="20" Stretch="Uniform" VerticalAlignment="Center" />

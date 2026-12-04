@@ -52,7 +52,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     public MainWindow()
     {
         InitializeComponent();
-        ThemePalette.Apply(false);
+        ApplyCurrentTheme();
         LoadSettings();
         LoadAccounts();
         ResetAccount();
@@ -132,6 +132,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void ApplyCurrentTheme()
     {
         ThemePalette.Apply(settings.DarkTheme);
+        WindowTitleBar.ApplicationTheme = settings.DarkTheme ? Wpf.Ui.Appearance.ApplicationTheme.Dark : Wpf.Ui.Appearance.ApplicationTheme.Light;
+        WindowTitleBar.ButtonsForeground = ResourceBrush("EpSecondary");
         ThemeIcon.Symbol = settings.DarkTheme ? Wpf.Ui.Controls.SymbolRegular.WeatherSunny24 : Wpf.Ui.Controls.SymbolRegular.WeatherMoon24;
         ThemeLabel.Text = settings.DarkTheme ? "冰川浅色" : "深海深色";
     }
