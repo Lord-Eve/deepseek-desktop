@@ -29,9 +29,9 @@
      <ScrollViewer VerticalScrollBarVisibility="Auto">
       <StackPanel Margin="0,0,8,0">
        <TextBlock Text="服务概览" FontSize="27" FontWeight="SemiBold" Margin="0,0,0,6"/>
-       <TextBlock Text="把 DeepSeek、清言、Grok 或 Buddy 模型接到你熟悉的客户端。" Foreground="#7B879E" Margin="0,0,0,16" TextWrapping="Wrap"/>
+       <TextBlock Text="把 DeepSeek、清言、Grok、Buddy 或 DeepAI Code 模型接到你熟悉的客户端。" Foreground="#7B879E" Margin="0,0,0,16" TextWrapping="Wrap"/>
        <TextBlock Text="当前服务平台（停止服务后可切换）" Style="{StaticResource Label}"/>
-       <ComboBox x:Name="ProviderBox" SelectedIndex="0" SelectionChanged="Provider_SelectionChanged" Margin="0,0,0,18" Padding="10,8"><ComboBoxItem Content="DeepSeek"/><ComboBoxItem Content="智谱清言"/><ComboBoxItem Content="Grok OAuth（CLI 通道）"/><ComboBoxItem Content="CodeBuddy（国内版）"/><ComboBoxItem Content="WorkBuddy（国际版）"/></ComboBox>
+       <ComboBox x:Name="ProviderBox" SelectedIndex="0" SelectionChanged="Provider_SelectionChanged" Margin="0,0,0,18" Padding="10,8"><ComboBoxItem Content="DeepSeek"/><ComboBoxItem Content="智谱清言"/><ComboBoxItem Content="Grok OAuth（CLI 通道）"/><ComboBoxItem Content="CodeBuddy（国内版）"/><ComboBoxItem Content="WorkBuddy（国际版）"/><ComboBoxItem Content="DeepAI Code"/></ComboBox>
        <StackPanel x:Name="GrokModelPanel" Visibility="Collapsed" Margin="0,0,0,18"><TextBlock Text="Grok 默认测试模型（预设目录，实际可用性取决于账号权限）" Style="{StaticResource Label}"/><ComboBox x:Name="GrokModelBox" SelectionChanged="GrokModel_SelectionChanged" Padding="10,8"/></StackPanel>
        <StackPanel x:Name="BuddyModelPanel" Visibility="Collapsed" Margin="0,0,0,18">
         <TextBlock Text="默认测试模型（可输入模型 ID，保存后用于测试）" Style="{StaticResource Label}"/>
@@ -100,6 +100,19 @@
         <TextBlock x:Name="BuddyLoginHelp" Text="在官方网页完成登录，授权后可关闭浏览器。" Foreground="#7B879E" TextWrapping="Wrap" Margin="0,8,0,12"/>
         <WrapPanel><Button x:Name="BuddyLoginButton" Content="登录 / 重新登录" Click="BuddyLogin_Click"/><Button x:Name="CancelBuddyLoginButton" Content="取消登录 / 查询" Click="CancelBuddyLogin_Click" IsEnabled="False"/><Button x:Name="QueryBuddyBalanceButton" Content="查询积分余额" Click="QueryBuddyBalance_Click"/></WrapPanel>
         <TextBlock x:Name="BuddyBalanceStatus" Text="积分余额尚未查询；查询不会领取奖励或发送对话。" Foreground="#7B879E" FontSize="11" TextWrapping="Wrap" Margin="0,8,0,0"/>
+       </StackPanel>
+       <StackPanel x:Name="DeepAiCredentials" Visibility="Collapsed" Margin="0,14,0,0">
+        <TextBlock x:Name="DeepAiLoginStatus" Text="尚未完成 DeepAI Code 登录或填写 Api-Key。" Foreground="#64748B" TextWrapping="Wrap"/>
+        <TextBlock Text="推荐使用浏览器在 DeepAI 官方页面授权（无需安装 DeepAI Code 客户端）；也可在下方手动填写自己的 Api-Key。本程序不读取其他软件的凭据文件。" Foreground="#7B879E" TextWrapping="Wrap" Margin="0,8,0,12"/>
+        <WrapPanel><Button x:Name="DeepAiLoginButton" Content="浏览器登录 DeepAI Code" Click="DeepAiLogin_Click"/><Button x:Name="CancelDeepAiLoginButton" Content="取消登录 / 查询" Click="CancelDeepAiLogin_Click" IsEnabled="False"/><Button x:Name="QueryDeepAiBalanceButton" Content="查询 Theos 额度" Click="QueryDeepAiBalance_Click"/></WrapPanel>
+        <StackPanel x:Name="DeepAiCodePanel" Visibility="Collapsed" Margin="0,12,0,0">
+         <TextBlock Text="如果浏览器未自动跳回，可将回调地址中的 code 粘贴到这里，再点击完成登录。" Foreground="#64748B" TextWrapping="Wrap"/>
+         <PasswordBox x:Name="DeepAiAuthorizationCode" MaxLength="4096" Margin="0,8,0,8" IsEnabled="False"/>
+         <Button x:Name="SubmitDeepAiCodeButton" Content="完成登录" Click="SubmitDeepAiCode_Click" IsEnabled="False" HorizontalAlignment="Left"/>
+        </StackPanel>
+        <TextBlock Text="或手动填写 DeepAI Code Api-Key（修改时留空保留原值）" Style="{StaticResource Label}"/>
+        <PasswordBox x:Name="DeepAiApiKeyBox" MaxLength="512"/>
+        <TextBlock x:Name="DeepAiBalanceStatus" Text="Theos 额度尚未查询；查询不会自动签到或发送对话。" Foreground="#7B879E" FontSize="11" TextWrapping="Wrap" Margin="0,8,0,0"/>
        </StackPanel>
        <CheckBox x:Name="AccountEnabled" Content="启用这个账号" IsChecked="True" Margin="0,18,0,18"/>
        <StackPanel Orientation="Horizontal"><Button x:Name="SaveAccountButton" Content="保存账号" Click="SaveAccount_Click" Background="#4D6BFE" Foreground="White"/><Button x:Name="CredentialHelpButton" Content="如何获取 device_id" Click="DeviceHelp_Click"/></StackPanel>

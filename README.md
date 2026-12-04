@@ -2,7 +2,7 @@
 
 [GitHub 仓库](https://github.com/Lord-Eve/deepseek-desktop) · [预发布下载](https://github.com/Lord-Eve/deepseek-desktop/releases) · [Windows 构建记录](https://github.com/Lord-Eve/deepseek-desktop/actions/workflows/windows.yml)
 
-面向 Windows 11 x64 的非官方桌面客户端，支持 DeepSeek、智谱清言、Grok OAuth（CLI 通道）、CodeBuddy（国内版）与 WorkBuddy（国际版）。使用原生窗口管理账号与服务，在 `127.0.0.1` 提供 OpenAI 兼容 API，可供 Cherry Studio、AstrBot、Eve pet、tibo watch 等客户端配置接入。取得初始登录授权后，无需一直打开浏览器，也无需安装 Node、Python 或 .NET 运行时。
+面向 Windows 11 x64 的非官方桌面客户端，支持 DeepSeek、智谱清言、Grok OAuth（CLI 通道）、CodeBuddy（国内版）、WorkBuddy（国际版）与 DeepAI Code。使用原生窗口管理账号与服务，在 `127.0.0.1` 提供 OpenAI 兼容 API，可供 Cherry Studio、AstrBot、Eve pet、tibo watch 等客户端配置接入。取得初始登录授权后，无需一直打开浏览器，也无需安装 Node、Python 或 .NET 运行时。
 
 **当前版本**：0.6.7，DeepSeek 引擎固定为 ds-free-api v0.5.1。本版让清言网页端繁忙时提前结束请求并丢弃久等的排队请求，避免之后集中回复过时消息，见 [0.6.7 发布说明](docs/releases/v0.6.7.md)。桌面层采用 WPF/.NET 8，清言、Grok、CodeBuddy 与 WorkBuddy 使用原生 C# 适配。用户已确认清言 API 与工具调用成功；其余新增通道通过模拟协议检查，真实登录、模型调用与额度仍待本机验证。
 
@@ -13,6 +13,12 @@
 两个区域分别保存授权、模型和账号，不能互换令牌；同一平台每次启用一个账号。凭据按当前 Windows 用户使用 DPAPI 加密保存，过期时自动续期，无法续期时提示重新登录。客户端继续使用程序显示的本地地址和 API Key，默认测试模型为 `deepseek-v4.1-flash`；先主动刷新模型目录，再按自己账号的权限选择。模型目录和积分查询不发送对话；“发送测试消息”会真实调用模型并可能消耗额度。
 
 支持范围、使用步骤和检查边界见 [CodeBuddy / WorkBuddy 接入说明](docs/buddy.md)。这部分使用固定版本开源适配器的协议事实独立实现 C#，不执行其插件；真实账号和免费权益仍需登录后确认。
+
+## 使用 DeepAI Code（原生接入）
+
+停止服务后在“服务概览”选择 `DeepAI Code`，到“账号管理”填写名称并点击“浏览器登录 DeepAI Code”完成官方页面授权（也可在下方直接手动填写自己的 `Api-Key` 后保存）。凭据按当前 Windows 用户使用 DPAPI 加密保存，不读取 `~/.deepai-code` 等其他软件的文件，无需安装 DeepAI Code 客户端或 Node。每次启用一个账号。
+
+客户端继续使用程序显示的本地地址与 API Key，默认测试模型为 `glm-5.3-flash`，可点击“获取账号模型列表”读取最新目录（`/v1/models` 会标注免费/付费与 `responses` 专属模型）。启动仅读取模型目录，不发送对话、不在后台自动签到；仅在手动点击“查询 Theos 额度”时访问 `/theos`。提供 `/v1/models`、`/v1/chat/completions` 与 `/v1/responses`（文本、思考与函数工具）。详细边界与已知上游风险（车道版本 `426`、出口 VPN 判定 `not_available`、未实现专有自证头 `X-DeepAI-Code-Proof` 等）见 [DeepAI Code 接入说明](docs/deepai.md)。
 
 ## 使用 Grok OAuth（CLI 通道）
 

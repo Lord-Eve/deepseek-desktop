@@ -1,5 +1,13 @@
 # 验证记录
 
+## 分支 `feat/deepai-code-provider` DeepAI Code 原生接入
+
+2026-12-04，分支 `feat/deepai-code-provider` 在本机 Windows 通过：117 项核心检查、15 项 Windows DPAPI/ACL/Job 检查、98 项清言网关检查、53 项 Grok 检查、282 项 Buddy 检查、135 项 DeepAI Code 契约检查、85 项 WPF 界面检查、24 项更新检查。所有检查均使用虚构凭据、隔离目录与模拟上游，不读取真实账号或软件目录、不发送真实模型请求、不消耗真实额度。
+
+DeepAI Code 检查覆盖：本机真实机器指纹 SHA-256 归一化与占位 UUID 过滤、浏览器 OAuth/PKCE 回环回调与 state 校验、`/exchange/v2/` 404 回退与 503 重试、手工授权码回填、账号标识格式校验、启动仅读 `/models`（不调用 `/theos` 或对话）、仅手动查询 `/theos` 额度、请求头对齐（`Api-Key`、`X-DeepAI-Code-Theos: 8`、`X-DeepAI-Code-Instance`、`X-DeepAI-Code-Machine`、`User-Agent: node`，且不伪造 `X-DeepAI-Code-Proof`）、错误语义映射（`426`、`not_available`、`auth_required`、`social_login_required`、`network_bound`、`theos_exhausted`、`session_busy`、`400` 形状重试）、Chat 流式/非流式与思考/函数工具闭环、常规模型桥接 `/v1/responses` 与 `openai-responses` 模型原生转发 `/deepai_code/responses`，以及本地鉴权、防跨源与小时限额。
+
+未验证：真实 DeepAI 网页 OAuth 登录、实际出口网络可用性、真实免费/付费模型调用与 Theos 扣减；上述项目仍需用户在本机使用真实账号验收。
+
 ## v0.6.7 清言请求积压与过时回复
 
 用户反馈清言通道请求失败，等待后回复几分钟前的消息，随后集中回复多条。AstrBot 日志显示北京时间 12 月 2 日午后网页端请求挂起约两分钟后返回 504，并夹杂 502、404；单账号排队导致后续请求积压。

@@ -46,6 +46,14 @@ try
     Check(PrivateStorage.Load().Accounts[3].RefreshToken == "fixture-buddy-rotated-refresh", "Rotated Buddy refresh tokens must survive encrypted reload.");
     var buddyDisk = Encoding.UTF8.GetString(File.ReadAllBytes(PrivateStorage.SettingsPath));
     Check(!buddyDisk.Contains("fixture-buddy-access-only") && !buddyDisk.Contains("fixture-buddy-rotated-refresh") && !buddyDisk.Contains("fixture-buddy-user"), "Buddy credentials and identity must remain encrypted on disk.");
+    s.Provider = Providers.DeepAi;
+    s.DeepAiModel = "deepseek-v4.1-flash";
+    s.Accounts.Add(new Account { Provider = Providers.DeepAi, Name = "DeepAI fixture", AccessToken = "fixture-deepai-apikey-0123456789", Login = "fixture-deepai-user" });
+    PrivateStorage.Save(s);
+    var deepAi = PrivateStorage.Load();
+    Check(deepAi.Provider == Providers.DeepAi && deepAi.DeepAiModel == "deepseek-v4.1-flash" && deepAi.Accounts[4].Id == s.Accounts[4].Id && deepAi.Accounts[4].AccessToken == "fixture-deepai-apikey-0123456789" && deepAi.Accounts[3].RefreshToken == s.Accounts[3].RefreshToken, "DeepAI Code Api-Key and model must round-trip through DPAPI without changing other providers.");
+    var deepAiDisk = Encoding.UTF8.GetString(File.ReadAllBytes(PrivateStorage.SettingsPath));
+    Check(!deepAiDisk.Contains("fixture-deepai-apikey-0123456789") && !deepAiDisk.Contains("fixture-deepai-user"), "DeepAI Code credentials must remain encrypted on disk.");
     File.WriteAllBytes(PrivateStorage.SettingsPath, [0, 1, 2, 3]);
     bool failedClosed = false;
     try { _ = PrivateStorage.Load(); } catch (System.ComponentModel.Win32Exception) { failedClosed = true; }

@@ -33,7 +33,8 @@ internal sealed class EngineHost : IDisposable
     private QingyanGateway? qingyan;
     private GrokGateway? grok;
     private BuddyGateway? buddy;
-    public bool IsRunning => buddy?.IsRunning == true || grok?.IsRunning == true || qingyan?.IsRunning == true || spawned && process is { HasExited: false };
+    private DeepAiGateway? deepAi;
+    public bool IsRunning => deepAi?.IsRunning == true || buddy?.IsRunning == true || grok?.IsRunning == true || qingyan?.IsRunning == true || spawned && process is { HasExited: false };
     public bool IsReady { get; private set; }
     public string? BaseUrl => active?.BaseUrl;
     public event Action<string>? Log;
@@ -49,6 +50,13 @@ internal sealed class EngineHost : IDisposable
             if (IsRunning) throw new InvalidOperationException("服务已在运行。");
             await CleanupAsync();
             settings.Validate();
+            if (settings.Provider == Providers.DeepAi)
+            {
+                active = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(settings))!;
+                starting = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+                deepAi = new DeepAiGateway(active, line => Log?.Invoke(line));
+                await deepAi.StartAsync(starting.Token); IsReady = true; return;
+            }
             if (settings.Provider is Providers.CodeBuddy or Providers.WorkBuddy)
             {
                 active = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(settings))!;
@@ -135,6 +143,7 @@ internal sealed class EngineHost : IDisposable
     private async Task CleanupAsync()
     {
         IsReady = false;
+        if (deepAi != null) { await deepAi.DisposeAsync(); deepAi = null; }
         if (buddy != null) { await buddy.DisposeAsync(); buddy = null; }
         if (grok != null) { await grok.DisposeAsync(); grok = null; }
         if (qingyan != null) { await qingyan.DisposeAsync(); qingyan = null; }
@@ -186,6 +195,7 @@ internal sealed class EngineHost : IDisposable
     public async Task<JsonElement> AdminAsync(string resource)
     {
         if (resource is not ("stats" or "status")) throw new ArgumentException("不支持的状态资源。");
+        if (deepAi != null) return deepAi.Status(resource);
         if (buddy != null) return buddy.Status(resource);
         if (grok != null) return grok.Status(resource);
         if (qingyan != null) return qingyan.Status(resource);
@@ -207,7 +217,7 @@ internal sealed class EngineHost : IDisposable
         if (!response.IsSuccessStatusCode)
         {
             string detail = "请查看运行日志。";
-            if (active!.Provider is Providers.Grok or Providers.CodeBuddy or Providers.WorkBuddy)
+            if (active!.Provider is Providers.Grok or Providers.CodeBuddy or Providers.WorkBuddy or Providers.DeepAi)
             {
                 try
                 {
@@ -230,8 +240,8 @@ internal sealed class EngineHost : IDisposable
             ["model"] = settings.Model, ["messages"] = new[] { new { role = "user", content = "请仅回复：连接成功" } },
             ["stream"] = false, ["web_search_options"] = new { search_context_size = "none" }
         };
-        // Buddy's catalog decides the default: some non-DeepSeek models cannot disable reasoning.
-        if (!Providers.IsBuddy(settings.Provider)) request["reasoning_effort"] = settings.Provider == Providers.Grok ? "low" : "none";
+        // Buddy and DeepAI catalogs decide the default: some models cannot disable reasoning.
+        if (!Providers.IsBuddy(settings.Provider) && settings.Provider != Providers.DeepAi) request["reasoning_effort"] = settings.Provider == Providers.Grok ? "low" : "none";
         return request;
     }
 

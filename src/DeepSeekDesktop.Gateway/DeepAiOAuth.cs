@@ -1,0 +1,211 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+
+namespace DeepSeekDesktop.Gateway;
+
+public sealed class DeepAiLoginInput : IDisposable
+{
+    private readonly TaskCompletionSource<string> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationTokenRegistration cancellation;
+    internal DeepAiLoginInput(CancellationToken token) => cancellation = token.Register(() => completion.TrySetCanceled(token));
+    internal Task<string> Code => completion.Task;
+    public bool CanSubmit => !completion.Task.IsCompleted;
+    public bool SubmitCode(string code)
+    {
+        code = (code ?? "").Trim();
+        return code.Length is > 0 and <= 4096 && code.All(c => c is >= '!' and <= '~') && completion.TrySetResult(code);
+    }
+    internal void Reject() => completion.TrySetException(new UpstreamException(401, "DeepAI Code 登录未获授权，请重试。"));
+    public void Dispose() { completion.TrySetCanceled(); cancellation.Dispose(); }
+}
+
+// Browser OAuth + PKCE (RFC 8252 loopback callback) matching DeepAI Code 0.3.45-0.3.56.
+public sealed class DeepAiOAuth(HttpClient http, DeepAiProduct? product = null, int callbackPort = 0, TimeSpan? retryBaseDelay = null)
+{
+    private static readonly Regex AccountIdPattern = new("^[1-9][0-9]{0,19}$", RegexOptions.CultureInvariant);
+    private static readonly Regex LegacyAccountIdPattern = new("^[a-f0-9]{64}$", RegexOptions.CultureInvariant);
+    private readonly DeepAiProduct product = product ?? new DeepAiProduct();
+    private readonly TimeSpan retryBase = retryBaseDelay ?? TimeSpan.FromMilliseconds(500);
+
+    private static string Base64Url(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    public static string Challenge(string verifier) => Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
+    public static (string Verifier, string Challenge) NewPkce()
+    {
+        string verifier = Base64Url(RandomNumberGenerator.GetBytes(32));
+        return (verifier, Challenge(verifier));
+    }
+
+    public Uri SignInUrl(string state, int port, string challenge)
+    {
+        var query = new List<string>
+        {
+            "state=" + Uri.EscapeDataString(state),
+            "port=" + port
+        };
+        if (!string.IsNullOrEmpty(challenge))
+        {
+            query.Add("code_challenge=" + Uri.EscapeDataString(challenge));
+            query.Add("code_challenge_method=S256");
+        }
+        return new Uri(product.ModelUrl("/desktop_auth/").AbsoluteUri + "?" + string.Join('&', query));
+    }
+
+    public async Task<DeepAiCredentials> ExchangeAsync(string code, string verifier, CancellationToken cancellation)
+    {
+        code = (code ?? "").Trim();
+        if (code.Length is 0 or > 4096 || code.Any(c => c < 33 || c > 126))
+            throw new UpstreamException(400, "DeepAI Code 授权码格式无效。");
+        var payload = new Dictionary<string, string> { ["code"] = code };
+        bool recoverable = !string.IsNullOrEmpty(verifier);
+        if (recoverable) payload["code_verifier"] = verifier;
+        string bodyText = JsonSerializer.Serialize(payload);
+
+        for (int attempt = 0; ; attempt++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            string path = recoverable ? "/desktop_auth/exchange/v2/" : "/desktop_auth/exchange/";
+            using var request = new HttpRequestMessage(HttpMethod.Post, product.ModelUrl(path));
+            request.Headers.TryAddWithoutValidation("User-Agent", "node");
+            request.Headers.TryAddWithoutValidation("Accept", "*/*");
+            request.Headers.TryAddWithoutValidation("Accept-Language", "*");
+            request.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "cors");
+            request.Content = new StringContent(bodyText, Encoding.UTF8, "application/json");
+            HttpResponseMessage response;
+            try
+            {
+                response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation);
+            }
+            catch (HttpRequestException)
+            {
+                if (recoverable && attempt < 2) { await WaitBackoffAsync(attempt, cancellation); continue; }
+                throw new UpstreamException(502, "DeepAI Code 登录服务连接失败，请检查网络。");
+            }
+            using (response)
+            {
+                if (recoverable && attempt == 0 && response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    recoverable = false;
+                    continue;
+                }
+                if (recoverable && attempt < 2 && response.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.InternalServerError or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)
+                {
+                    await WaitBackoffAsync(attempt, cancellation);
+                    continue;
+                }
+                if (!response.IsSuccessStatusCode)
+                    throw (await DeepAiHttp.ReadErrorAsync(response, cancellation)).Exception;
+                using var json = await DeepAiHttp.ReadJsonAsync(response, cancellation);
+                return ParseCredentials(json.RootElement);
+            }
+        }
+    }
+
+    private async Task WaitBackoffAsync(int attempt, CancellationToken cancellation)
+    {
+        if (retryBase <= TimeSpan.Zero) return;
+        var delay = TimeSpan.FromMilliseconds(Math.Min(2000, retryBase.TotalMilliseconds * (attempt + 1)));
+        await Task.Delay(delay, cancellation);
+    }
+
+    internal static DeepAiCredentials ParseCredentials(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new UpstreamException(502, "DeepAI Code 登录响应格式无效。");
+        string apiKey = DeepAiHttp.Text(root, "api_key");
+        if (apiKey.Length == 0) apiKey = DeepAiHttp.Text(root, "key");
+        apiKey = apiKey.Trim();
+        if (apiKey.Length is < 16 or > 512 || apiKey.Any(c => c < 33 || c > 126))
+            throw new UpstreamException(502, "DeepAI Code 登录响应缺少有效的 Api-Key。");
+        ValidateIdentity(root);
+        string username = DeepAiHttp.Text(root, "username").Trim();
+        if (username.Length > 254 || username.Any(char.IsControl)) username = "";
+        bool isPro = root.TryGetProperty("is_pro", out var pro) && pro.ValueKind == JsonValueKind.True;
+        return new(apiKey, username, isPro);
+    }
+
+    private static void ValidateIdentity(JsonElement root)
+    {
+        bool hasAccountId = root.TryGetProperty("account_id", out var accountIdNode) && accountIdNode.ValueKind != JsonValueKind.Null;
+        if (hasAccountId)
+        {
+            if (accountIdNode.ValueKind != JsonValueKind.String || !AccountIdPattern.IsMatch(accountIdNode.GetString()!))
+                throw new UpstreamException(502, "DeepAI Code 登录响应中的账号标识格式无效。");
+        }
+        if (root.TryGetProperty("legacy_account_ids", out var legacyNode) && legacyNode.ValueKind != JsonValueKind.Null)
+        {
+            if (!hasAccountId || legacyNode.ValueKind != JsonValueKind.Array || legacyNode.GetArrayLength() == 0)
+                throw new UpstreamException(502, "DeepAI Code 登录响应中的历史账号标识无效。");
+            foreach (var item in legacyNode.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String || !LegacyAccountIdPattern.IsMatch(item.GetString()!))
+                    throw new UpstreamException(502, "DeepAI Code 登录响应中的历史账号标识包含非法项。");
+            }
+        }
+    }
+
+    public async Task<DeepAiCredentials> LoginAsync(Func<Uri, Task> openBrowser, CancellationToken cancellation, Action<DeepAiLoginInput>? codeReady = null)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        timeout.CancelAfter(TimeSpan.FromMinutes(5));
+        // DeepAI rejects short state values (< 64 hex) with 400 Invalid desktop sign-in request.
+        string state = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        var (verifier, challenge) = NewPkce();
+        using var input = new DeepAiLoginInput(timeout.Token);
+
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [], ContentRootPath = AppContext.BaseDirectory });
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(options =>
+        {
+            options.Listen(IPAddress.Loopback, callbackPort);
+            options.AddServerHeader = false;
+            options.Limits.MaxRequestBodySize = 0;
+        });
+        await using var app = builder.Build();
+        app.Run(async context =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            context.Response.Headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
+            var supplied = Encoding.UTF8.GetBytes(context.Request.Query["state"].ToString());
+            var expected = Encoding.UTF8.GetBytes(state);
+            if (context.Request.Method != "GET" || context.Request.Path != "/auth-callback" || supplied.Length != expected.Length || !CryptographicOperations.FixedTimeEquals(supplied, expected))
+            {
+                context.Response.StatusCode = 400;
+                await context.Response.WriteAsync("Invalid sign-in callback.");
+                return;
+            }
+            if (context.Request.Query.ContainsKey("error")) input.Reject();
+            else if (input.SubmitCode(context.Request.Query["code"].ToString())) { }
+            else
+            {
+                context.Response.StatusCode = 400;
+                await context.Response.WriteAsync("Missing authorization code.");
+                return;
+            }
+            context.Response.ContentType = "text/plain; charset=utf-8";
+            await context.Response.WriteAsync("DeepAI Code 登录回调已收到，请返回 DeepSeek Desktop。此页面可关闭。");
+        });
+
+        await app.StartAsync(timeout.Token);
+        try
+        {
+            int boundPort = new Uri(app.Urls.First()).Port;
+            var url = SignInUrl(state, boundPort, challenge);
+            codeReady?.Invoke(input);
+            await openBrowser(url);
+            string code = await input.Code.WaitAsync(timeout.Token);
+            return await ExchangeAsync(code, verifier, timeout.Token);
+        }
+        finally
+        {
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await app.StopAsync(stop.Token);
+        }
+    }
+}
