@@ -1,8 +1,8 @@
 # 验证记录
 
-## 分支 `feat/deepai-code-provider` DeepAI Code 原生接入
+## v0.7.0 DeepAI Code 原生接入
 
-2026-12-04，分支 `feat/deepai-code-provider` 在本机 Windows 通过：118 项核心检查、15 项 Windows DPAPI/ACL/Job 检查、98 项清言网关检查、53 项 Grok 检查、282 项 Buddy 检查、167 项 DeepAI Code 契约检查、89 项 WPF 界面检查、24 项更新检查。所有检查均使用虚构凭据、隔离目录与模拟上游，不读取真实账号或软件目录、不发送真实模型请求、不消耗真实额度。
+2026-12-04，v0.7.0 发版前在本机 Windows 通过：118 项核心检查、15 项 Windows DPAPI/ACL/Job 检查、98 项清言网关检查、53 项 Grok 检查、282 项 Buddy 检查、167 项 DeepAI Code 契约检查、89 项 WPF 界面检查、24 项更新检查。所有检查均使用虚构凭据、隔离目录与模拟上游，不读取真实账号或软件目录、不发送真实模型请求、不消耗真实额度。
 
 DeepAI Code 检查覆盖：Win32 SMBIOS Type 1 二进制 UUID 解析与占位值过滤（并在本机确认与 WMI UUID 哈希一致、不阻塞 UI 线程）、浏览器 OAuth/PKCE 回环回调与 state 校验、`/exchange/v2/` 瞬时重试后仍可 404 回退 `/exchange/`、手工粘贴完整回调 URL/查询串及 state 校验、账号标识格式校验、启动仅读 `/models`（不调用 `/theos` 或对话）、仅手动查询 `/theos` 额度、请求头对齐（`Api-Key`、`X-DeepAI-Code-Theos: 8`、`X-DeepAI-Code-Instance`、`X-DeepAI-Code-Machine`、`User-Agent: node`，且不伪造 `X-DeepAI-Code-Proof`）、错误语义映射（`426`、`not_available`、`auth_required`、`social_login_required`、`network_bound`、`theos_exhausted`、`session_busy`、忽略 `"error": null`、`response.failed` 嵌套错误码、`400` 精简重发且无差异时不盲目重发）、Chat 流式/非流式与思考/函数工具闭环、常规模型桥接 `/v1/responses` 与 `openai-responses` 模型原生转发 `/deepai_code/responses`（含入站缺失内容与 `call_id` 配对校验、无加密思考剔除、出站工具调用与流式帧安全校验）、桌面端 `responses` 专属模型测试路由、切换与改 Key 时模型目录状态与缓存清理，以及本地鉴权、JSON `api_key` 脱敏、防跨源与小时限额。
 

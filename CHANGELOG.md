@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.7.0 — 2026-12-04
+
+- 新增 **DeepAI Code** 原生 C# 接入，仅监听 `127.0.0.1`，不依赖 DeepAI Code 官方桌面客户端、Node 或浏览器常驻，不读取 `~/.deepai-code` 等其他软件凭据。
+- 支持浏览器 OAuth / PKCE 登录（本机随机回环端口回调，并兼容手动粘贴完整回调地址或授权码）与手动填写 `Api-Key`，凭据通过 Windows DPAPI 加密保存。
+- 支持动态模型目录（`/v1/models` 标注免费/付费与 `responses` 专属模型）、手动查询 Theos 额度（不自动签到、不在后台轮询）、`/v1/chat/completions`（流式/非流式、思考归一化与函数工具）及 `/v1/responses`（常规模型桥接、`openai-responses` 模型原生透传并做入站/出站安全校验）。
+- 本机设备指纹通过 Windows Win32 API 直接读取 SMBIOS Type 1 UUID（占位值时回落 64 位注册表 `MachineGuid`）并取 SHA-256 哈希，不拉起外部 PowerShell 进程，不伪造多设备指纹或专有自证头 `X-DeepAI-Code-Proof`。
+
 ## 0.6.7 — 2026-12-04
 
 - 清言网页端繁忙时不再等待约两分钟的上游超时：45 秒内没有开始回复、或回复中途停顿超过 60 秒即结束本次请求。
