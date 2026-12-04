@@ -17,11 +17,12 @@ using DeepSeekDesktop.Gateway;
 
 namespace DeepSeekDesktop;
 
-public partial class MainWindow : Window
+public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 {
     private Settings settings = new();
     private readonly EngineHost engine = new();
     private readonly ConcurrentQueue<string> logs = new();
+    private readonly List<string> logHistory = new();
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(2) };
     private TrayHost? tray;
     private bool busy, polling, quitting, initialized;
@@ -30,6 +31,7 @@ public partial class MainWindow : Window
     private int stopRequests;
     private string? startFailure;
     private int editing = -1;
+    private bool keyRevealed;
     private CancellationTokenSource? testCancellation;
     private PoolStatus? poolStatus;
     private readonly CancellationTokenSource updateCancellation = new();
@@ -50,6 +52,11 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        ThemePalette.Apply(false);
+        LoadSettings();
+        LoadAccounts();
+        ResetAccount();
+
         engine.Log += line => { if (logs.Count < 2000) logs.Enqueue(line); };
         engine.RefreshTokenChanged += (old, next) => Dispatcher.Invoke(() =>
         {
@@ -96,7 +103,10 @@ public partial class MainWindow : Window
                         try { PrivateStorage.CleanRuntime(dir); } catch (IOException) { logs.Enqueue("历史运行目录未能清除，请停止其他后端实例后重试。"); }
                 }
             initialized = true;
+            ApplyCurrentTheme();
             LoadSettings(); LoadAccounts(); ResetAccount();
+            AccountEditorCard.Visibility = Visibility.Collapsed;
+            UpdateEmptyAccountsVisibility();
             tray = new TrayHost(() => Dispatcher.Invoke(ShowWindow), StopServiceAsync, QuitAsync);
             UpdateState(); timer.Start();
             var args = Environment.GetCommandLineArgs()[1..];
@@ -109,7 +119,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show("无法读取或保护本机设置。为避免覆盖现有账号数据，程序将退出。\n\n" + ex.Message, "DeepSeek Desktop", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show("无法读取或保护本机设置。为避免覆盖现有账号数据，程序将退出。\n\n" + ex.Message, "EveProxy", MessageBoxButton.OK, MessageBoxImage.Error);
             quitting = true; Application.Current.Shutdown();
         }
     }
@@ -119,41 +129,103 @@ public partial class MainWindow : Window
     private bool IsSigningIn => grokLoginCancellation != null || buddyOperationCancellation != null || deepAiOperationCancellation != null;
     private bool CanMutateConfig => !quitting && !engine.IsRunning && !busy && !stopInProgress && !updating && !IsSigningIn;
 
+    private void ApplyCurrentTheme()
+    {
+        ThemePalette.Apply(settings.DarkTheme);
+        ThemeIcon.Symbol = settings.DarkTheme ? Wpf.Ui.Controls.SymbolRegular.WeatherSunny24 : Wpf.Ui.Controls.SymbolRegular.WeatherMoon24;
+        ThemeLabel.Text = settings.DarkTheme ? "冰川浅色" : "深海深色";
+    }
+
+    private void ToggleTheme_Click(object sender, RoutedEventArgs e)
+    {
+        bool next = !settings.DarkTheme;
+        settings.DarkTheme = next;
+        ApplyCurrentTheme();
+        UpdateState();
+        if (initialized)
+        {
+            try
+            {
+                var candidate = Clone();
+                candidate.DarkTheme = next;
+                PrivateStorage.Save(candidate);
+            }
+            catch (Exception ex) { logs.Enqueue("未能保存主题偏好：" + ex.GetType().Name); }
+        }
+    }
+
+    private string FormatDisplayedApiKey() =>
+        keyRevealed || settings.ApiKey.Length <= 12
+            ? settings.ApiKey
+            : $"sk-local-••••{settings.ApiKey[^4..]}";
+
+    private void ToggleKeyMask_Click(object sender, RoutedEventArgs e)
+    {
+        keyRevealed = !keyRevealed;
+        ApiKeyBox.Text = FormatDisplayedApiKey();
+        KeyEyeIcon.Symbol = keyRevealed ? Wpf.Ui.Controls.SymbolRegular.EyeOff24 : Wpf.Ui.Controls.SymbolRegular.Eye24;
+    }
+
+    private void RefreshProviderChannelItems()
+    {
+        int selectedIndex = Array.IndexOf(ProviderTexts.OrderedProviders, settings.Provider);
+        if (selectedIndex < 0) selectedIndex = 0;
+
+        bool prev = loadingProvider;
+        loadingProvider = true;
+        try
+        {
+            ProviderBox.ItemsSource = ProviderTexts.OrderedProviders
+                .Select(p => new ProviderChannelItem(
+                    p,
+                    Providers.DisplayName(p),
+                    settings.Accounts.Count(a => a.Provider == p && a.Enabled),
+                    p == settings.Provider))
+                .ToArray();
+            ProviderBox.SelectedIndex = selectedIndex;
+        }
+        finally { loadingProvider = prev; }
+    }
+
     private void LoadSettings()
     {
         loadingProvider = true;
-        ProviderBox.SelectedIndex = settings.Provider switch
+        try
         {
-            Providers.Qingyan => 1,
-            Providers.Grok => 2,
-            Providers.CodeBuddy => 3,
-            Providers.WorkBuddy => 4,
-            Providers.DeepAi => 5,
-            _ => 0
-        };
-        GrokModelBox.ItemsSource = GrokProtocol.Models;
-        GrokModelBox.SelectedItem = settings.GrokModel;
-        BuddyModelBox.ItemsSource = buddyModels.TryGetValue(BuddyModelCacheKey(), out var models) ? models : new[] { settings.Model };
-        BuddyModelBox.Text = settings.Model;
-        loadingProvider = false;
+            RefreshProviderChannelItems();
+            GrokModelBox.ItemsSource = GrokProtocol.Models;
+            GrokModelBox.SelectedItem = settings.GrokModel;
+            BuddyModelBox.ItemsSource = buddyModels.TryGetValue(BuddyModelCacheKey(), out var models) ? models : new[] { settings.Model };
+            BuddyModelBox.Text = settings.Model;
+            QingyanThinkingBox.IsChecked = settings.QingyanThinking;
+            QingyanReuseBox.IsChecked = settings.QingyanReuseConversation;
+        }
+        finally { loadingProvider = false; }
 
         bool qingyan = settings.Provider == Providers.Qingyan;
         bool grok = settings.Provider == Providers.Grok;
         bool buddy = Providers.IsBuddy(settings.Provider);
         bool deepAi = settings.Provider == Providers.DeepAi;
 
+        StaticModelPanel.Visibility = !grok && !buddy && !deepAi ? Visibility.Visible : Visibility.Collapsed;
         GrokModelPanel.Visibility = GrokCredentials.Visibility = grok ? Visibility.Visible : Visibility.Collapsed;
         BuddyModelPanel.Visibility = buddy || deepAi ? Visibility.Visible : Visibility.Collapsed;
+        QingyanOptionsPanel.Visibility = QingyanCredentials.Visibility = qingyan ? Visibility.Visible : Visibility.Collapsed;
         BuddyCredentials.Visibility = buddy ? Visibility.Visible : Visibility.Collapsed;
         DeepAiCredentials.Visibility = deepAi ? Visibility.Visible : Visibility.Collapsed;
         DeepSeekCredentials.Visibility = qingyan || grok || buddy || deepAi ? Visibility.Collapsed : Visibility.Visible;
-        QingyanCredentials.Visibility = qingyan ? Visibility.Visible : Visibility.Collapsed;
+
+        ChannelTitle.Text = settings.ProviderName;
+        ChannelProtocolMeta.Text = ProviderTexts.ProtocolSummary(settings.Provider);
+        ActiveProviderLabel.Text = settings.ProviderName;
+        ActiveModelLabel.Text = settings.Model;
 
         BuddyLoginButton.Content = "登录 / 重新登录 " + settings.ProviderName;
         BuddyLoginHelp.Text = ProviderTexts.BuddyLoginHelp(settings.Provider);
         CredentialHelpButton.Content = ProviderTexts.CredentialHelpButtonLabel(settings.Provider);
         ModelHint.Text = ProviderTexts.ModelHint(settings);
         StartupHint.Text = ProviderTexts.StartupHint(settings.Provider);
+        GuideStepsText.Text = ProviderTexts.GuideSteps(settings.Provider);
         if ((buddy || deepAi) && !buddyModels.ContainsKey(BuddyModelCacheKey()))
             BuddyModelsStatus.Text = ProviderTexts.InitialModelCatalogStatus(settings.Provider);
 
@@ -162,27 +234,29 @@ public partial class MainWindow : Window
         ProxyBox.Text = settings.ProxyUrl;
         SearchEnabled.IsChecked = settings.SearchEnabled;
         EndpointBox.Text = settings.BaseUrl;
-        QingyanThinkingBox.IsChecked = settings.QingyanThinking;
-        QingyanReuseBox.IsChecked = settings.QingyanReuseConversation;
-        ApiKeyBox.Text = settings.ApiKey;
+        ApiKeyBox.Text = FormatDisplayedApiKey();
+        HintRootUrlText.Text = $"自动追加 /v1 的客户端请填 http://127.0.0.1:{settings.Port}";
+        SnippetBox.Text =
+            "$headers = @{ Authorization = 'Bearer <从顶栏复制的 Key>' }\n" +
+            $"$body = @{{ model = '{settings.Model}'; messages = @(@{{ role = 'user'; content = '你好' }}); stream = $false }} | ConvertTo-Json -Depth 5\n" +
+            $"Invoke-RestMethod '{settings.BaseUrl}/chat/completions' -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body))";
     }
 
     private void Provider_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!initialized || loadingProvider) return;
+        if (!initialized || loadingProvider || ProviderBox.SelectedIndex < 0) return;
         try
         {
             var candidate = Clone();
-            candidate.Provider = ProviderBox.SelectedIndex switch
-            {
-                1 => Providers.Qingyan,
-                2 => Providers.Grok,
-                3 => Providers.CodeBuddy,
-                4 => Providers.WorkBuddy,
-                5 => Providers.DeepAi,
-                _ => Providers.DeepSeek
-            };
-            Save(candidate); ResetAccount(); poolStatus = null; TestReply.Text = "尚未测试"; UpdateState();
+            int idx = Math.Clamp(ProviderBox.SelectedIndex, 0, ProviderTexts.OrderedProviders.Length - 1);
+            candidate.Provider = ProviderTexts.OrderedProviders[idx];
+            Save(candidate);
+            ResetAccount();
+            AccountEditorCard.Visibility = Visibility.Collapsed;
+            UpdateEmptyAccountsVisibility();
+            poolStatus = null;
+            TestReply.Text = "尚未测试";
+            UpdateState();
             BuddyModelsStatus.Text = ProviderTexts.InitialModelCatalogStatus(settings.Provider);
             Tell($"已切换到{settings.ProviderName}。原平台账号已保留；客户端模型请改为 {settings.Model}。");
         }
@@ -196,11 +270,28 @@ public partial class MainWindow : Window
         catch (Exception ex) { LoadSettings(); Error(ex); }
     }
 
+    private void QingyanOption_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!initialized || loadingProvider) return;
+        try
+        {
+            var candidate = Clone();
+            candidate.QingyanThinking = QingyanThinkingBox.IsChecked == true;
+            candidate.QingyanReuseConversation = QingyanReuseBox.IsChecked == true;
+            Save(candidate);
+            Tell("清言通道参数已加密保存。");
+        }
+        catch (Exception ex) { LoadSettings(); Error(ex); }
+    }
+
     private void Save(Settings candidate)
     {
         if (engine.IsRunning || busy || stopInProgress || IsSigningIn || updating)
             throw new InvalidOperationException("请先停止服务或完成当前登录、查询、更新，再修改配置。");
-        PrivateStorage.Save(candidate); settings = candidate; LoadSettings(); LoadAccounts();
+        PrivateStorage.Save(candidate);
+        settings = candidate;
+        LoadSettings();
+        LoadAccounts();
     }
 
     private void Tell(string text) => Notice.Text = text;
@@ -208,9 +299,12 @@ public partial class MainWindow : Window
     private void Error(Exception ex)
     {
         var safe = LogRedactor.Redact(ex.Message, settings, "");
-        Tell(safe); logs.Enqueue(safe);
-        MessageBox.Show(this, safe, "DeepSeek Desktop", MessageBoxButton.OK, MessageBoxImage.Information);
+        Tell(safe);
+        logs.Enqueue(safe);
+        MessageBox.Show(this, safe, "EveProxy", MessageBoxButton.OK, MessageBoxImage.Information);
     }
+
+    private Brush ResourceBrush(string key) => (Brush)Application.Current.Resources[key]!;
 
     private void UpdateState()
     {
@@ -219,16 +313,22 @@ public partial class MainWindow : Window
         bool editable = !running && !busy && !stopInProgress && !signingIn && !updating;
 
         StartButton.IsEnabled = editable;
+        StartButton.Visibility = running || busy ? Visibility.Collapsed : Visibility.Visible;
+        StopButton.IsEnabled = (running || busy) && !stopInProgress;
+        StopButton.Visibility = running || busy ? Visibility.Visible : Visibility.Collapsed;
+        RunningLockBar.Visibility = running || busy ? Visibility.Visible : Visibility.Collapsed;
+
         ProviderBox.IsEnabled = GrokModelBox.IsEnabled = editable;
         BuddyModelBox.IsEnabled = SaveBuddyModelButton.IsEnabled = RefreshBuddyModelsButton.IsEnabled = editable;
+        QingyanThinkingBox.IsEnabled = QingyanReuseBox.IsEnabled = editable;
         CancelBuddyOperationButton.Visibility = buddyOperationCancellation != null || deepAiOperationCancellation != null ? Visibility.Visible : Visibility.Collapsed;
-        StopButton.IsEnabled = (running || busy) && !stopInProgress;
         ProbeButton.IsEnabled = ready && !busy && !stopInProgress;
         TestButton.IsEnabled = ready && poolStatus?.HasUsableAccount == true && !busy && !stopInProgress && testCancellation == null;
 
         AccountEditor.IsEnabled = !running && !busy && !stopInProgress && !updating;
-        SettingsEditor.IsEnabled = NewAccountButton.IsEnabled = DeleteAccountButton.IsEnabled = editable;
-        AccountList.IsEnabled = SaveAccountButton.IsEnabled = AccountName.IsEnabled = AccountEnabled.IsEnabled = !signingIn;
+        SettingsEditor.IsEnabled = NewAccountButton.IsEnabled = DeleteAccountButton.IsEnabled = EmptyAccountsPanel.IsEnabled = editable;
+        AccountList.IsEnabled = !running && !busy && !stopInProgress && !signingIn && !updating;
+        SaveAccountButton.IsEnabled = AccountName.IsEnabled = AccountEnabled.IsEnabled = !signingIn;
 
         GrokLoginButton.IsEnabled = !signingIn;
         CancelGrokLoginButton.IsEnabled = grokLoginCancellation != null;
@@ -247,9 +347,29 @@ public partial class MainWindow : Window
         CancelUpdateButton.Visibility = UpdateProgressBar.Visibility = updating ? Visibility.Visible : Visibility.Collapsed;
 
         ServiceStatus.Text = stopInProgress ? "停止中" : busy ? "正在启动" : ready ? poolStatus?.Title ?? "账号状态待确认" : running ? "初始化中" : startFailure != null ? "自动启动失败" : "已停止";
-        StatusPill.Background = new SolidColorBrush(ready
-            ? poolStatus is { HasUsableAccount: true, HasFailures: false } ? Color.FromRgb(225, 246, 236) : Color.FromRgb(255, 237, 213)
-            : Color.FromRgb(237, 240, 246));
+
+        if (ready && poolStatus is { HasUsableAccount: true, HasFailures: false })
+        {
+            StatusPill.Background = ResourceBrush("EpSuccessSoft");
+            StatusPill.BorderBrush = Brushes.Transparent;
+            StatusDot.Fill = ResourceBrush("EpSuccess");
+            ServiceStatus.Foreground = ResourceBrush("EpSuccessText");
+        }
+        else if (ready || busy || startFailure != null)
+        {
+            StatusPill.Background = ResourceBrush("EpWarnBg");
+            StatusPill.BorderBrush = ResourceBrush("EpWarnBorder");
+            StatusDot.Fill = ResourceBrush("EpWarn");
+            ServiceStatus.Foreground = ResourceBrush("EpWarn");
+        }
+        else
+        {
+            StatusPill.Background = ResourceBrush("EpSubtleBg");
+            StatusPill.BorderBrush = ResourceBrush("EpBorder");
+            StatusDot.Fill = ResourceBrush("EpTertiary");
+            ServiceStatus.Foreground = ResourceBrush("EpSecondary");
+        }
+
         ServiceDetail.Text = ready
             ? poolStatus?.Detail ?? "本地端口已启动，账号状态尚未确认；请等待状态读取或查看日志。"
             : busy ? "正在连接上游并初始化账号，最长等待 3 分钟；可随时停止。"
@@ -258,10 +378,23 @@ public partial class MainWindow : Window
         tray?.SetStatus(ServiceStatus.Text);
     }
 
+    internal void SelectPage(int index)
+    {
+        Pages.SelectedIndex = index;
+        NavWorkspace.IsChecked = index == 0;
+        NavConnect.IsChecked = index == 1;
+        NavLogs.IsChecked = index == 2;
+        NavSettings.IsChecked = index == 3;
+    }
+
     private void Navigate_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is Button b) Pages.SelectedIndex = int.Parse((string)b.Tag);
+        if (sender is FrameworkElement { Tag: string tag } && int.TryParse(tag, out int index))
+            SelectPage(index);
     }
+
+    private void JumpActiveProvider_Click(object sender, RoutedEventArgs e) => SelectPage(0);
+    private void JumpLogs_Click(object sender, RoutedEventArgs e) => SelectPage(2);
 
     private void SaveSettings_Click(object sender, RoutedEventArgs e)
     {
@@ -285,29 +418,60 @@ public partial class MainWindow : Window
     private void RegenerateKey_Click(object sender, RoutedEventArgs e)
     {
         if (MessageBox.Show(this, "重新生成后，所有客户端都需要更新 API Key。继续？", "重新生成 API Key", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
-        try { var candidate = Clone(); candidate.ApiKey = Settings.NewKey(); Save(candidate); Tell("新的 Key 已保存，可回到服务概览复制。"); }
+        try { var candidate = Clone(); candidate.ApiKey = Settings.NewKey(); Save(candidate); Tell("新的本地 API Key 已加密保存，可直接从顶部栏复制。"); }
         catch (Exception ex) { Error(ex); }
     }
 
-    private async Task CopyAsync(string value, string notice)
+    private async Task CopyAsync(string value, string notice, Button? button = null)
     {
         if (copying) { Tell("正在等待剪贴板，请稍候。"); return; }
         copying = true;
         try
         {
-            Tell("正在复制…");
-            Tell(await ClipboardWriter.CopyAsync(value)
-                ? notice
-                : "剪贴板正被其他程序占用，未能完成复制。请稍后重试，或暂时关闭剪贴板管理工具。");
+            bool ok = await ClipboardWriter.CopyAsync(value);
+            Tell(ok ? notice : "剪贴板正被其他程序占用，未能完成复制。请稍后重试，或暂时关闭剪贴板管理工具。");
+            if (ok && button?.Content is string label)
+            {
+                button.Content = "✓ 已复制";
+                _ = RestoreButtonLabelAsync(button, label);
+            }
         }
         catch (Exception) { Tell("复制未完成，请稍后重试。"); }
         finally { copying = false; }
     }
 
-    private async void CopyUrl_Click(object sender, RoutedEventArgs e) => await CopyAsync(settings.BaseUrl, "API 地址已复制。");
-    private async void CopyKey_Click(object sender, RoutedEventArgs e) => await CopyAsync(settings.ApiKey, "API Key 已复制，请粘贴到客户端的 Key 设置中。");
-    private async void CopyLogs_Click(object sender, RoutedEventArgs e) => await CopyAsync(LogsBox.Text, "日志已复制；对外分享前请检查是否含个人信息。");
-    private void ClearLogs_Click(object sender, RoutedEventArgs e) { logs.Clear(); LogsBox.Clear(); Tell("日志显示已清空。"); }
+    private static async Task RestoreButtonLabelAsync(Button button, string original)
+    {
+        await Task.Delay(1200);
+        button.Content = original;
+    }
+
+    private async void CopyUrl_Click(object sender, RoutedEventArgs e) => await CopyAsync(settings.BaseUrl, "API 地址已复制。", CopyUrlButton);
+    private async void CopyKey_Click(object sender, RoutedEventArgs e) => await CopyAsync(settings.ApiKey, "API Key 已复制，请粘贴到客户端的 Key 设置中。", CopyKeyButton);
+    private async void CopySnippet_Click(object sender, RoutedEventArgs e) => await CopyAsync(SnippetBox.Text, "终端自检命令已复制。", CopySnippetButton);
+    private async void CopyCli_Click(object sender, RoutedEventArgs e) => await CopyAsync("DeepSeekDesktop.exe --start-service --tray", "静默启动参数已复制。", CopyCliButton);
+    private async void CopyLogs_Click(object sender, RoutedEventArgs e) => await CopyAsync(LogsBox.Text, "日志已复制；对外分享前请检查是否含个人信息。", CopyLogsButton);
+
+    private void LogFilter_TextChanged(object sender, TextChangedEventArgs e) => RenderLogHistory();
+
+    private void ClearLogs_Click(object sender, RoutedEventArgs e)
+    {
+        logs.Clear();
+        logHistory.Clear();
+        LogsBox.Clear();
+        Tell("日志显示已清空。");
+    }
+
+    internal void RenderLogHistory()
+    {
+        string keyword = LogFilterBox.Text.Trim();
+        var filtered = keyword.Length == 0
+            ? logHistory
+            : logHistory.Where(l => l.Contains(keyword, StringComparison.OrdinalIgnoreCase));
+        LogsBox.Text = string.Join('\n', filtered) + (logHistory.Count > 0 ? "\n" : "");
+        LogsBox.ScrollToEnd();
+    }
+
     private void OpenData_Click(object sender, RoutedEventArgs e) { try { Process.Start(new ProcessStartInfo(PrivateStorage.Root) { UseShellExecute = true }); } catch (Exception ex) { Error(ex); } }
     private void OpenReadme_Click(object sender, RoutedEventArgs e) { try { Process.Start(new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "README.md")) { UseShellExecute = true }); } catch (Exception ex) { Error(ex); } }
 
@@ -331,7 +495,7 @@ public partial class MainWindow : Window
         buddyOperationCancellation?.Cancel();
         deepAiOperationCancellation?.Cancel();
         try { if (initialized) await engine.StopAsync(); }
-        catch (Exception) { MessageBox.Show(this, "退出时未能完成运行文件清理，下次启动将再次尝试清理。", "DeepSeek Desktop", MessageBoxButton.OK, MessageBoxImage.Information); }
+        catch (Exception) { MessageBox.Show(this, "退出时未能完成运行文件清理，下次启动将再次尝试清理。", "EveProxy", MessageBoxButton.OK, MessageBoxImage.Information); }
         finally { tray?.Dispose(); engine.Dispose(); Application.Current.Shutdown(); }
     }
 }

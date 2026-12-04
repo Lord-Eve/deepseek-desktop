@@ -66,7 +66,7 @@ catch (Exception ex)
             try { Process.Start(new ProcessStartInfo(Path.Combine(plan.InstallDirectory, UpdatePackage.Executable)) { UseShellExecute = false, WorkingDirectory = plan.InstallDirectory }); } catch (Exception) { }
     }
     NativeDialog.ShowError("更新未完成。" + (ex is AggregateException ? "恢复也遇到问题，请保留备份并手动恢复。" : "原版本和设置已保留，可稍后重试。") +
-        (plan == null ? "" : "\n\n更新备份位置：" + plan.SessionDirectory), "DeepSeek Desktop 更新");
+        (plan == null ? "" : "\n\n更新备份位置：" + plan.SessionDirectory), "EveProxy 更新");
     Environment.ExitCode = 1;
 }
 

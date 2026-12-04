@@ -14,16 +14,16 @@ internal sealed class TrayHost : IDisposable
     public TrayHost(Action onOpen, Func<Task> onStop, Func<Task> onQuit)
     {
         var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("打开 DeepSeek Desktop", null, (_, _) => onOpen());
+        menu.Items.Add("打开 EveProxy", null, (_, _) => onOpen());
         menu.Items.Add("停止服务", null, async (_, _) => await onStop());
         menu.Items.Add("退出程序", null, async (_, _) => await onQuit());
 
-        using var resource = Application.GetResourceStream(new Uri("pack://application:,,,/DeepSeekDesktop;component/Assets/deepseek-whale-girl.ico"))!.Stream;
+        using var resource = Application.GetResourceStream(new Uri("pack://application:,,,/DeepSeekDesktop;component/Assets/eveproxy.ico"))!.Stream;
         using var icon = new Icon(resource, Forms.SystemInformation.SmallIconSize);
         trayIcon = (Icon)icon.Clone();
         tray = new Forms.NotifyIcon
         {
-            Text = "DeepSeek Desktop · 已停止",
+            Text = "EveProxy · 已停止",
             Icon = trayIcon,
             ContextMenuStrip = menu,
             Visible = true
@@ -31,7 +31,7 @@ internal sealed class TrayHost : IDisposable
         tray.DoubleClick += (_, _) => onOpen();
     }
 
-    public void SetStatus(string statusText) => tray.Text = "DeepSeek Desktop · " + statusText;
+    public void SetStatus(string statusText) => tray.Text = "EveProxy · " + statusText;
 
     public void Dispose()
     {

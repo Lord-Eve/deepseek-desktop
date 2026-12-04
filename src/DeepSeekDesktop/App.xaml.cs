@@ -28,7 +28,7 @@ public partial class App : Application
         {
             // Startup scripts must never be held up by a dialog.
             if (startService) startRequest.Set();
-            else if (!startInTray) MessageBox.Show("DeepSeek Desktop 已在运行，请从系统托盘打开。", "DeepSeek Desktop");
+            else if (!startInTray) MessageBox.Show("EveProxy 已在运行，请从系统托盘打开。", "EveProxy");
             Shutdown(); return;
         }
         base.OnStartup(e);

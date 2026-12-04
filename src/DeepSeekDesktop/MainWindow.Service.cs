@@ -15,6 +15,8 @@ public partial class MainWindow
     {
         poolStatus = null; startFailure = null;
         int stops = stopRequests;
+        AccountEditorCard.Visibility = Visibility.Collapsed;
+        UpdateEmptyAccountsVisibility();
         busy = true; UpdateState(); TotalCount.Text = SuccessCount.Text = FailedCount.Text = "0";
         try
         {
@@ -85,13 +87,17 @@ public partial class MainWindow
 
     private async Task RefreshAsync()
     {
-        while (logs.TryDequeue(out var line)) LogsBox.AppendText($"[{DateTime.Now:HH:mm:ss}] {line}\n");
-        if (LogsBox.Text.Length > 120000)
+        bool appended = false;
+        while (logs.TryDequeue(out var line))
         {
-            var text = LogsBox.Text;
-            var cut = text.IndexOf('\n', text.Length - 90000);
-            LogsBox.Text = cut >= 0 ? text[(cut + 1)..] : text[^90000..];
+            logHistory.Add($"[{DateTime.Now:HH:mm:ss}] {line}");
+            appended = true;
         }
+        if (logHistory.Count > 1500)
+            logHistory.RemoveRange(0, logHistory.Count - 1200);
+        if (appended)
+            RenderLogHistory();
+
         if (!busy && !stopInProgress && engine.IsReady && !engine.IsRunning)
         {
             try { await engine.StopAsync(); Tell("协议引擎已意外退出，运行配置已清理。请查看日志后重新启动。"); }

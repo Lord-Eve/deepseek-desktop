@@ -38,7 +38,7 @@ public partial class MainWindow
 
     private void ShowUpdates_Click(object sender, RoutedEventArgs e)
     {
-        Pages.SelectedIndex = 2;
+        SelectPage(3);
         UpdateStatus.BringIntoView();
     }
 

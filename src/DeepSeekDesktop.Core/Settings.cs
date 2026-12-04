@@ -18,7 +18,7 @@ public sealed class Account
     public string BuddyEnterpriseId { get; set; } = "";
     public string BuddyAccountType { get; set; } = "personal";
     public long BuddyRefreshExpiresAt { get; set; }
-    public string Name { get; set; } = "我的 DeepSeek";
+    public string Name { get; set; } = "我的账号";
     public string Login { get; set; } = "";
     public string Password { get; set; } = "";
     public string DeviceId { get; set; } = "";
@@ -73,6 +73,7 @@ public sealed class Settings
     public bool QingyanThinking { get; set; }
     public bool QingyanReuseConversation { get; set; }
     public string ProxyUrl { get; set; } = "";
+    public bool DarkTheme { get; set; }
     public List<Account> Accounts { get; set; } = [];
     // True after the user starts the service, false after the user stops it; quitting and shutdown leave it as is.
     public bool? ServiceDesired { get; set; }

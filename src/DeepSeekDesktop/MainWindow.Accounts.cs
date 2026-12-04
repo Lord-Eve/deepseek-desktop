@@ -14,12 +14,22 @@ namespace DeepSeekDesktop;
 
 public partial class MainWindow
 {
+    private void UpdateEmptyAccountsVisibility()
+    {
+        bool hasAccounts = AccountList.Items.Count > 0;
+        EmptyAccountsPanel.Visibility = !hasAccounts && AccountEditorCard.Visibility != Visibility.Visible
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
     private void LoadAccounts()
     {
         var accounts = settings.Accounts.Where(a => a.Provider == settings.Provider).ToList();
         AccountList.ItemsSource = null;
         AccountList.ItemsSource = accounts;
         AccountSummary.Text = $"{settings.ProviderName} · {accounts.Count} 个账号 · {accounts.Count(a => a.Enabled)} 个启用";
+        RefreshProviderChannelItems();
+        UpdateEmptyAccountsVisibility();
     }
 
     private void ResetAccount()
@@ -27,6 +37,7 @@ public partial class MainWindow
         editing = -1;
         AccountList.SelectedIndex = -1;
         AccountEditorTitle.Text = "添加账号";
+        DeleteAccountButton.Visibility = Visibility.Collapsed;
         AccountName.Text = "我的 " + settings.ProviderName;
         AccountLogin.Text = "";
         AccountPassword.Clear();
@@ -42,11 +53,11 @@ public partial class MainWindow
         DeepAiBalanceStatus.Text = "Theos 额度尚未查询；查询不会自动签到或发送对话。";
     }
 
-    private void AccountList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void PopulateEditorForAccount(Account a)
     {
-        if (AccountList.SelectedItem is not Account a) return;
         editing = settings.Accounts.IndexOf(a);
         AccountEditorTitle.Text = "编辑账号";
+        DeleteAccountButton.Visibility = Visibility.Visible;
         AccountName.Text = a.Name;
         AccountLogin.Text = a.Login;
         AccountPassword.Clear();
@@ -57,12 +68,97 @@ public partial class MainWindow
         AccountEnabled.IsChecked = a.Enabled;
         GrokLoginStatus.Text = a.Provider == Providers.Grok && a.RefreshToken.Length > 0 ? "已保存 Grok 授权。启动时按需刷新；实际模型权限和额度请单独测试。" : "尚未登录 Grok。";
         BuddyLoginStatus.Text = Providers.IsBuddy(a.Provider) && a.RefreshToken.Length > 0 ? $"已保存{Providers.DisplayName(a.Provider)}授权；启动时按需刷新，实际模型权限请发送测试消息确认。" : "尚未完成浏览器授权。";
-        BuddyBalanceStatus.Text = "所选账号的积分余额尚未查询。";
+        BuddyBalanceStatus.Text = AccountDisplay.SessionQuotas.TryGetValue(a.Id, out var q1) ? $"最近查询：{q1}" : "所选账号的积分余额尚未查询。";
         DeepAiLoginStatus.Text = a.Provider == Providers.DeepAi && a.AccessToken.Length > 0 ? "已保存 DeepAI Code Api-Key；可获取模型目录、查询 Theos 额度或启动本地服务。" : "尚未完成 DeepAI Code 登录或填写 Api-Key。";
-        DeepAiBalanceStatus.Text = "所选账号的 Theos 额度尚未查询；查询不会自动签到或发送对话。";
+        DeepAiBalanceStatus.Text = AccountDisplay.SessionQuotas.TryGetValue(a.Id, out var q2) ? $"最近查询：{q2}" : "所选账号的 Theos 额度尚未查询；查询不会自动签到或发送对话。";
+        AccountEditorCard.Visibility = Visibility.Visible;
+        UpdateEmptyAccountsVisibility();
     }
 
-    private void NewAccount_Click(object sender, RoutedEventArgs e) { ResetAccount(); AccountName.Focus(); }
+    private void AccountList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (AccountList.SelectedItem is not Account a) return;
+        PopulateEditorForAccount(a);
+    }
+
+    private void NewAccount_Click(object sender, RoutedEventArgs e)
+    {
+        ResetAccount();
+        AccountEditorCard.Visibility = Visibility.Visible;
+        UpdateEmptyAccountsVisibility();
+        AccountName.Focus();
+    }
+
+    private void CloseEditor_Click(object sender, RoutedEventArgs e)
+    {
+        ResetAccount();
+        AccountEditorCard.Visibility = Visibility.Collapsed;
+        UpdateEmptyAccountsVisibility();
+    }
+
+    private void RowEditAccount_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: Account a })
+        {
+            AccountList.SelectedItem = a;
+            PopulateEditorForAccount(a);
+        }
+    }
+
+    private void RowToggleAccount_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not CheckBox { Tag: Account target } box) return;
+        if (!CanMutateConfig)
+        {
+            box.IsChecked = target.Enabled;
+            Tell("请先停止服务或完成当前登录、更新操作，再启用或停用账号。");
+            return;
+        }
+        try
+        {
+            var candidate = Clone();
+            int idx = settings.Accounts.IndexOf(target);
+            if (idx < 0) return;
+            bool next = !candidate.Accounts[idx].Enabled;
+            if (next && settings.Provider is not (Providers.DeepSeek or Providers.Qingyan))
+            {
+                foreach (var other in candidate.Accounts.Where(a => a.Provider == settings.Provider))
+                    other.Enabled = false;
+            }
+            candidate.Accounts[idx].Enabled = next;
+            Save(candidate);
+            Tell(next ? $"已启用账号「{target.Name}」。" : $"已停用账号「{target.Name}」。");
+        }
+        catch (Exception ex) { LoadAccounts(); Error(ex); }
+    }
+
+    private void RowDeleteAccount_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: Account target }) return;
+        int idx = settings.Accounts.IndexOf(target);
+        if (idx < 0) return;
+        if (MessageBox.Show(this, $"从本机删除账号「{target.Name}」的加密保存信息？", "删除账号", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        try
+        {
+            var candidate = Clone();
+            candidate.Accounts.RemoveAt(idx);
+            Save(candidate);
+            ResetAccount();
+            AccountEditorCard.Visibility = Visibility.Collapsed;
+            UpdateEmptyAccountsVisibility();
+            Tell("账号已从本机删除。");
+        }
+        catch (Exception ex) { Error(ex); }
+    }
+
+    private void RowQueryQuota_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: Account target }) return;
+        AccountList.SelectedItem = target;
+        editing = settings.Accounts.IndexOf(target);
+        if (target.Provider == Providers.DeepAi) QueryDeepAiBalance_Click(sender, e);
+        else if (Providers.IsBuddy(target.Provider)) QueryBuddyBalance_Click(sender, e);
+    }
 
     private void SaveAccount_Click(object sender, RoutedEventArgs e)
     {
@@ -75,6 +171,13 @@ public partial class MainWindow
                 throw new ArgumentException("DeepAI Code Api-Key 格式无效（应为不含空格的 16–512 位 ASCII 字符）。");
             string access = settings.Provider == Providers.DeepAi && deepAiKey.Length > 0 ? deepAiKey : old?.AccessToken ?? "";
             string login = settings.Provider == Providers.DeepAi ? (deepAiKey.Length > 0 && old?.AccessToken != deepAiKey ? "" : old?.Login ?? "") : AccountLogin.Text.Trim();
+            bool enable = AccountEnabled.IsChecked == true;
+            if (enable && settings.Provider is not (Providers.DeepSeek or Providers.Qingyan))
+            {
+                for (int i = 0; i < candidate.Accounts.Count; i++)
+                    if (i != editing && candidate.Accounts[i].Provider == settings.Provider)
+                        candidate.Accounts[i].Enabled = false;
+            }
             var value = new Account
             {
                 Id = old?.Id ?? Guid.NewGuid().ToString("N"),
@@ -86,7 +189,7 @@ public partial class MainWindow
                 Login = login,
                 Password = AccountPassword.Password.Length > 0 ? AccountPassword.Password : old?.Password ?? "",
                 DeviceId = AccountDevice.Password.Length > 0 ? AccountDevice.Password.Trim() : old?.DeviceId ?? "",
-                Enabled = AccountEnabled.IsChecked == true
+                Enabled = enable
             };
             if (old != null)
             {
@@ -102,23 +205,36 @@ public partial class MainWindow
             if (editing >= 0) candidate.Accounts[editing] = value; else candidate.Accounts.Add(value);
             if (settings.Provider == Providers.DeepAi && deepAiKey.Length > 0 && old?.AccessToken != deepAiKey)
                 buddyModels.Remove(Providers.DeepAi + ":" + value.Id);
-            Save(candidate); ResetAccount(); Tell("账号已加密保存。启动服务后可查看账号池状态。");
+            Save(candidate);
+            ResetAccount();
+            AccountEditorCard.Visibility = Visibility.Collapsed;
+            UpdateEmptyAccountsVisibility();
+            Tell("账号已加密保存。启动服务后可查看账号池状态。");
         }
         catch (Exception ex) { Error(ex); }
     }
 
     private void DeleteAccount_Click(object sender, RoutedEventArgs e)
     {
-        if (AccountList.SelectedIndex < 0) { Tell("请先选择账号。"); return; }
+        if (editing < 0 || editing >= settings.Accounts.Count) { Tell("请先选择账号。"); return; }
         if (MessageBox.Show(this, "从本机删除选中账号的保存信息？", "删除账号", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
-        try { var candidate = Clone(); candidate.Accounts.RemoveAt(editing); Save(candidate); ResetAccount(); Tell("账号已从本机删除。"); }
+        try
+        {
+            var candidate = Clone();
+            candidate.Accounts.RemoveAt(editing);
+            Save(candidate);
+            ResetAccount();
+            AccountEditorCard.Visibility = Visibility.Collapsed;
+            UpdateEmptyAccountsVisibility();
+            Tell("账号已从本机删除。");
+        }
         catch (Exception ex) { Error(ex); }
     }
 
     private void DeviceHelp_Click(object sender, RoutedEventArgs e)
     {
-        var (title, body) = ProviderTexts.CredentialHelpDialog(settings.Provider);
-        MessageBox.Show(this, body, title, MessageBoxButton.OK, MessageBoxImage.Information);
+        GuideExpander.IsExpanded = true;
+        GuideExpander.BringIntoView();
     }
 
     private void SaveBuddyModel_Click(object sender, RoutedEventArgs e)
@@ -157,7 +273,7 @@ public partial class MainWindow
             ? candidate.Accounts[editing]
             : candidate.Accounts.SingleOrDefault(a => a.Provider == settings.Provider && a.Enabled);
         if (account == null || account.RefreshToken.Length < 16)
-            throw new ArgumentException("请先在账号管理中完成当前平台的浏览器授权，并启用一个账号。");
+            throw new ArgumentException("请先完成当前通道的浏览器授权，并启用一个账号。");
         return account;
     }
 
@@ -181,7 +297,7 @@ public partial class MainWindow
             if (index < 0) candidate.Accounts.Add(account);
             PrivateStorage.Save(candidate); settings = candidate; buddyModels.Remove(BuddyModelCacheKey());
             LoadSettings(); LoadAccounts(); AccountList.SelectedItem = account;
-            BuddyLoginStatus.Text = "授权已加密保存，可以关闭浏览器。请获取模型目录，再启动服务发送测试消息。";
+            BuddyLoginStatus.Text = "授权已加密保存，可以关闭浏览器。请刷新模型目录，再启动服务发送测试消息。";
             BuddyModelsStatus.Text = "授权已更新，请重新获取当前账号的模型目录。";
             Tell("浏览器授权已保存；尚未发送模型对话。");
         }
@@ -209,7 +325,7 @@ public partial class MainWindow
             if (ids.Length == 0) throw new InvalidOperationException("账号没有返回可用模型，未替换当前测试模型。");
             buddyModels[provider + ":" + account.Id] = ids; string typed = BuddyModelBox.Text; BuddyModelBox.ItemsSource = ids; BuddyModelBox.Text = typed;
             var gated = models.Where(model => model.Tier != null).Select(model => $"{model.Id}（{model.Tier}）").ToArray();
-            BuddyModelsStatus.Text = $"已读取 {ids.Length} 个模型；选择后点击“保存测试模型”。目录不按账号套餐过滤，不代表每个模型都能调用。"
+            BuddyModelsStatus.Text = $"已读取 {ids.Length} 个模型；选择后点击“保存模型”。目录不按账号套餐过滤，不代表每个模型都能调用。"
                 + (gated.Length == 0 ? "" : $"以下模型有套餐限制，免费账号调用会报 11158：{string.Join("、", gated)}。");
             Tell("账号模型目录已读取，未发送模型对话。");
         }
@@ -232,8 +348,10 @@ public partial class MainWindow
             var client = new BuddyClient(http, account, (id, tokens) => Dispatcher.Invoke(() => SaveBuddyTokens(provider, id, tokens)));
             var balance = await client.FetchBalanceAsync(cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested(); if (quitting) return;
+            string summary = $"{balance.Credits:0.####} 积分 · {balance.ActivePackages} 资源包";
+            AccountDisplay.SessionQuotas[account.Id] = summary;
             BuddyBalanceStatus.Text = $"账号「{account.Name}」：{balance.Credits:0.####} 积分；{balance.ActivePackages} 个有效资源包；查询于 {balance.CheckedAt.ToLocalTime():MM-dd HH:mm}。";
-            Tell("积分余额已读取，未领取奖励或发送对话。");
+            Tell($"积分余额已读取（{summary}），未领取奖励或发送对话。");
         }
         catch (OperationCanceledException) { if (!quitting) BuddyBalanceStatus.Text = "积分查询已取消或超时，余额未确认。"; }
         catch (Exception ex) { if (!quitting) { BuddyBalanceStatus.Text = "积分余额读取失败，余额未确认。"; Error(ex); } }
@@ -249,7 +367,7 @@ public partial class MainWindow
             ? candidate.Accounts[editing]
             : candidate.Accounts.SingleOrDefault(a => a.Provider == Providers.DeepAi && a.Enabled);
         if (account == null || account.AccessToken.Length < 16)
-            throw new ArgumentException("请先在账号管理中完成 DeepAI Code 浏览器登录或保存有效 Api-Key，并启用一个账号。");
+            throw new ArgumentException("请先完成 DeepAI Code 浏览器登录或保存有效 Api-Key，并启用一个账号。");
         return account;
     }
 
@@ -277,7 +395,7 @@ public partial class MainWindow
             if (index < 0) candidate.Accounts.Add(account);
             PrivateStorage.Save(candidate); settings = candidate; buddyModels.Remove(BuddyModelCacheKey());
             LoadSettings(); LoadAccounts(); AccountList.SelectedItem = account;
-            DeepAiLoginStatus.Text = "DeepAI Code Api-Key 已加密保存，可以关闭浏览器。请获取模型目录，再启动服务发送测试消息。";
+            DeepAiLoginStatus.Text = "DeepAI Code Api-Key 已加密保存，可以关闭浏览器。请刷新模型目录，再启动服务发送测试消息。";
             BuddyModelsStatus.Text = "授权已更新，请重新获取 DeepAI Code 模型目录。";
             Tell("DeepAI Code 授权已保存；尚未发送模型对话或签到。");
         }
@@ -313,7 +431,7 @@ public partial class MainWindow
             buddyModels[Providers.DeepAi + ":" + account.Id] = ids; string typed = BuddyModelBox.Text; BuddyModelBox.ItemsSource = ids; BuddyModelBox.Text = typed;
             int freeCount = models.Count(m => m.IsFree), paidCount = models.Count - freeCount;
             var responsesOnly = models.Where(m => m.IsResponsesOnly).Select(m => m.Id).ToArray();
-            BuddyModelsStatus.Text = $"已读取 {ids.Length} 个模型（免费 {freeCount} 个，付费 {paidCount} 个）；选择后点击“保存测试模型”。"
+            BuddyModelsStatus.Text = $"已读取 {ids.Length} 个模型（免费 {freeCount} 个，付费 {paidCount} 个）；选择后点击“保存模型”。"
                 + (responsesOnly.Length == 0 ? "" : $"以下模型仅支持 /v1/responses：{string.Join("、", responsesOnly)}。");
             Tell("DeepAI Code 模型目录已读取，未发送模型对话或签到。");
         }
@@ -337,8 +455,10 @@ public partial class MainWindow
             string refreshNote = "";
             if (!string.IsNullOrEmpty(balance.RefreshAt))
                 refreshNote = DateTimeOffset.TryParse(balance.RefreshAt, out var refresh) ? $"；刷新时间 {refresh.ToLocalTime():MM-dd HH:mm}" : $"；刷新时间 {balance.RefreshAt}";
+            string summary = $"{balance.Balance:0.####} Theos";
+            AccountDisplay.SessionQuotas[account.Id] = summary;
             DeepAiBalanceStatus.Text = $"账号「{account.Name}」：余额 {balance.Balance:0.####} Theos（本次发放 {balance.Granted:0.####}）{refreshNote}；查询于 {balance.CheckedAt.ToLocalTime():MM-dd HH:mm}。";
-            Tell("DeepAI Code Theos 额度已读取，未发送模型对话。");
+            Tell($"DeepAI Code 额度已读取（{summary}），未发送模型对话。");
         }
         catch (OperationCanceledException) { if (!quitting) DeepAiBalanceStatus.Text = "额度查询已取消或超时，余额未确认。"; }
         catch (Exception ex) { if (!quitting) { DeepAiBalanceStatus.Text = "Theos 额度读取失败，余额未确认。"; Error(ex); } }
