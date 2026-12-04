@@ -172,7 +172,7 @@ public sealed class DeepAiGateway : IAsyncDisposable
 
             if (nativeResponses)
             {
-                bool started = false;
+                var frames = stream ? new List<JsonObject>() : null;
                 JsonObject? completedResponse = null;
                 await foreach (var frame in client.ResponsesEventsAsync(request, cancellation.Token))
                 {
@@ -183,17 +183,22 @@ public sealed class DeepAiGateway : IAsyncDisposable
                             throw new UpstreamException(502, "DeepAI Code Responses 完成事件缺少回复对象。");
                         completedResponse = finalResponse;
                     }
-                    if (!stream) continue;
-                    if (!started)
-                    {
-                        started = true;
-                        context.Response.ContentType = "text/event-stream; charset=utf-8";
-                        context.Response.Headers.CacheControl = "no-cache";
-                    }
-                    await SseAsync(context, frame, cancellation.Token, type);
+                    frames?.Add(frame);
                 }
                 if (completedResponse == null) throw new UpstreamException(502, "DeepAI Code Responses 缺少完整回复。");
-                if (!stream) await context.Response.WriteAsJsonAsync(completedResponse, cancellation.Token);
+                // Validate tool calls, tool_choice, and arguments before delivering any native frames to the client.
+                DeepAiProtocol.ValidateNativeResponse(request, completedResponse, frames);
+                if (stream)
+                {
+                    context.Response.ContentType = "text/event-stream; charset=utf-8";
+                    context.Response.Headers.CacheControl = "no-cache";
+                    foreach (var frame in frames!)
+                        await SseAsync(context, frame, cancellation.Token, frame["type"]?.ToString());
+                }
+                else
+                {
+                    await context.Response.WriteAsJsonAsync(completedResponse, cancellation.Token);
+                }
             }
             else
             {

@@ -206,10 +206,30 @@ internal sealed class EngineHost : IDisposable
         return doc.RootElement.Clone();
     }
 
+    private async Task<bool> IsDeepAiResponsesModelAsync(string modelId, CancellationToken cancellation)
+    {
+        if (active?.Provider != Providers.DeepAi) return false;
+        try
+        {
+            using var request = Request(HttpMethod.Get, "/v1/models");
+            using var response = await http.SendAsync(request, cancellation);
+            if (!response.IsSuccessStatusCode) return false;
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellation));
+            if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array) return false;
+            foreach (var item in data.EnumerateArray())
+                if (item.TryGetProperty("id", out var id) && id.GetString() == modelId)
+                    return item.TryGetProperty("api", out var api) && string.Equals(api.GetString(), "responses", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (HttpRequestException) { }
+        catch (JsonException) { }
+        return false;
+    }
+
     public async Task<string> SendTestAsync(CancellationToken cancellation)
     {
-        using var request = Request(HttpMethod.Post, "/v1/chat/completions");
-        request.Content = JsonContent.Create(TestRequest(active!));
+        bool useResponses = await IsDeepAiResponsesModelAsync(active!.Model, cancellation);
+        using var request = Request(HttpMethod.Post, useResponses ? "/v1/responses" : "/v1/chat/completions");
+        request.Content = JsonContent.Create(useResponses ? TestResponsesRequest(active!) : TestRequest(active!));
         // The short timeout on status requests must not cut off an actual model completion.
         using var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(120) };
         using var response = await client.SendAsync(request, cancellation);
@@ -230,7 +250,28 @@ internal sealed class EngineHost : IDisposable
             throw new IOException($"测试失败：HTTP {(int)response.StatusCode}。{detail}");
         }
         using var doc = JsonDocument.Parse(json);
+        if (useResponses) return ExtractResponsesTestReply(doc.RootElement);
         return doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString() ?? "（返回内容为空）";
+    }
+
+    internal static object TestResponsesRequest(Settings settings) => new Dictionary<string, object>
+    {
+        ["model"] = settings.Model, ["input"] = "请仅回复：连接成功", ["store"] = false, ["stream"] = false
+    };
+
+    internal static string ExtractResponsesTestReply(JsonElement root)
+    {
+        if (!root.TryGetProperty("output", out var output) || output.ValueKind != JsonValueKind.Array) return "（返回内容为空）";
+        var text = new StringBuilder();
+        foreach (var item in output.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("type", out var t) || t.GetString() != "message") continue;
+            if (!item.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Array) continue;
+            foreach (var part in content.EnumerateArray())
+                if (part.ValueKind == JsonValueKind.Object && part.TryGetProperty("type", out var pt) && pt.GetString() == "output_text" && part.TryGetProperty("text", out var pv) && pv.ValueKind == JsonValueKind.String)
+                    text.Append(pv.GetString());
+        }
+        return text.Length > 0 ? text.ToString() : "（返回内容为空）";
     }
 
     internal static object TestRequest(Settings settings)

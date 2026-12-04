@@ -165,6 +165,7 @@ Check(deepAiRestored.DeepAiModel == "glm-5.3-flash" && deepAiRestored.Accounts[0
 Check(!EngineConfig.Render(deepAi, "fixture-admin").Contains("fixture-deepai"), "DeepAI Code credentials must not enter the Rust engine configuration.");
 Check(!LogRedactor.Redact("credential=fixture-deepai-key-0123456789", deepAi, "").Contains("fixture-deepai"), "DeepAI Code Api-Keys must be redacted from logs.");
 Check(LogRedactor.Redact("Api-Key: unknown-upstream-key", deepAi, "").Contains("隐藏整行"), "Unknown Api-Key headers must also be hidden.");
+Check(LogRedactor.Redact("""{"api_key":"secret-not-in-settings"}""", deepAi, "").Contains("隐藏整行"), "JSON-formatted api_key fields must also be hidden.");
 deepAi.Accounts.Add(new Account { Provider = Providers.DeepAi, Name = "Second", AccessToken = "fixture-second-deepai-key-012345" });
 Invalid(() => deepAi.Validate(), "DeepAI Code must not mix simultaneously enabled accounts.");
 deepAi.Accounts[1].Enabled = false; deepAi.Validate();

@@ -16,11 +16,12 @@ public static class DeepAiProtocol
         "reasoning_effort", "thinking", "max_tokens", "max_completion_tokens", "temperature", "top_p",
         "stop", "n", "response_format", "web_search_options", "store", "seed", "prompt_cache_key"
     ];
-    private static readonly string[] DesktopWhitelist =
+    // Minimal desktop chat field subset used when upstream rejects an extended payload with 400.
+    private static readonly string[] MinimalDesktopChatFields =
     [
         "model", "messages", "tools", "tool_choice", "parallel_tool_calls",
         "max_tokens", "max_completion_tokens", "temperature", "top_p", "stop",
-        "stream", "stream_options", "store", "seed", "reasoning_effort", "prompt_cache_key"
+        "stream", "store", "reasoning_effort"
     ];
     private static readonly string[] ResponseFields =
     [
@@ -81,15 +82,26 @@ public static class DeepAiProtocol
             ?? throw new ArgumentException("请使用当前账号 /v1/models 返回的模型名称。");
     }
 
+    // Strips optional top-level extension fields (stream_options, seed, prompt_cache_key)
+    // and non-essential message properties (reasoning_content, name) for a one-shot 400 retry.
     public static JsonObject SanitizeDesktopChat(JsonObject body)
     {
         var clean = new JsonObject();
-        foreach (string key in DesktopWhitelist)
+        foreach (string key in MinimalDesktopChatFields)
             if (body[key] is JsonNode node) clean[key] = node.DeepClone();
         clean["store"] = false;
         clean["stream"] = true;
-        if (clean["messages"] is JsonArray messages && (messages.Count == 0 || messages[0]?["role"]?.ToString() is not ("system" or "developer")))
-            messages.Insert(0, new JsonObject { ["role"] = "system", ["content"] = "You are a helpful assistant." });
+        if (clean["messages"] is JsonArray messages)
+        {
+            foreach (var item in messages)
+            {
+                if (item is not JsonObject message) continue;
+                message.Remove("reasoning_content");
+                message.Remove("name");
+            }
+            if (messages.Count == 0 || messages[0]?["role"]?.ToString() is not ("system" or "developer"))
+                messages.Insert(0, new JsonObject { ["role"] = "system", ["content"] = "You are a helpful assistant." });
+        }
         return clean;
     }
 
@@ -155,7 +167,13 @@ public static class DeepAiProtocol
                 if (message["tool_calls"] != null || message["content"] == null) throw new ArgumentException("消息缺少文本内容。");
                 message["content"] = text;
             }
-            if (role == "assistant") message["reasoning_content"] = message["reasoning_content"]?.GetValue<string>() ?? "";
+            if (role == "assistant")
+            {
+                // Preserve caller reasoning_content only when non-empty; do not inject empty strings.
+                string rc = message["reasoning_content"]?.GetValue<string>() ?? "";
+                if (rc.Length > 0) message["reasoning_content"] = rc;
+                else message.Remove("reasoning_content");
+            }
             else if (message["reasoning_content"] != null) throw new ArgumentException("仅 assistant 消息可带 reasoning_content。");
             if (role == "developer") message["role"] = "system";
         }
@@ -251,6 +269,13 @@ public static class DeepAiProtocol
         var info = RequireModel(input, catalog);
         ValidateResponsesEnvelope(source, info);
 
+        var instructions = new List<string>();
+        if (source["instructions"] != null)
+        {
+            string existing = source["instructions"]!.GetValue<string>();
+            if (!string.IsNullOrWhiteSpace(existing)) instructions.Add(existing);
+        }
+
         if (source["input"] is JsonValue value)
         {
             if (!value.TryGetValue<string>(out var prompt) || prompt.Length == 0)
@@ -259,31 +284,58 @@ public static class DeepAiProtocol
         else if (source["input"] is JsonArray turns)
         {
             if (turns.Count == 0 || turns.Count > 1000) throw new ArgumentException("Responses input 不能为空，且最多 1000 条。");
-            foreach (var node in turns)
+            var pending = new HashSet<string>(StringComparer.Ordinal);
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < turns.Count;)
             {
-                if (node is not JsonObject turn) throw new ArgumentException("Responses input 项无效。");
+                if (turns[i] is not JsonObject turn) throw new ArgumentException("Responses input 项无效。");
                 string? type = turn["type"]?.ToString();
-                if (type == "reasoning") { Text(turn["summary"], "summary_text"); continue; }
+                if (type == "reasoning")
+                {
+                    if (pending.Count > 0) throw new ArgumentException("请先回传上一轮全部工具结果。");
+                    if (turn["summary"] != null) Text(turn["summary"], "summary_text");
+                    string? encrypted = null;
+                    if (turn["encrypted_content"] != null) encrypted = turn["encrypted_content"]!.GetValue<string>();
+                    // Stateless store=false upstreams reject replayed reasoning items without encrypted_content.
+                    if (string.IsNullOrEmpty(encrypted)) { turns.RemoveAt(i); continue; }
+                    i++;
+                    continue;
+                }
                 if (type == "function_call")
                 {
                     string callId = turn["call_id"]?.GetValue<string>() ?? "", name = turn["name"]?.GetValue<string>() ?? "";
-                    if (!Identifier(callId) || !Name(name)) throw new ArgumentException("历史工具名称或 ID 无效。");
+                    if (!Identifier(callId) || !ids.Add(callId) || !Name(name)) throw new ArgumentException("历史工具名称或 ID 无效。");
                     if (turn["arguments"] is not JsonValue args || !args.TryGetValue<string>(out var raw)) throw new ArgumentException("历史工具调用缺少 arguments 字符串。");
                     Arguments(raw);
+                    pending.Add(callId);
+                    i++;
                     continue;
                 }
                 if (type == "function_call_output")
                 {
                     string callId = turn["call_id"]?.GetValue<string>() ?? "";
-                    if (!Identifier(callId)) throw new ArgumentException("tool_call_id 无效。");
+                    if (!Identifier(callId) || !pending.Remove(callId)) throw new ArgumentException("tool_call_id 必须对应尚未回传的工具调用。");
+                    if (turn["output"] == null) throw new ArgumentException("工具结果缺少输出内容。");
                     Text(turn["output"], "input_text", "text");
+                    i++;
                     continue;
                 }
                 if (type is not (null or "message")) throw new ArgumentException("Responses input 包含暂不支持的项目类型。");
+                if (pending.Count > 0) throw new ArgumentException("请先回传上一轮全部工具结果。");
                 string role = turn["role"]?.GetValue<string>() ?? "";
                 if (role is not ("user" or "assistant" or "system" or "developer")) throw new ArgumentException("不支持的消息角色。");
-                Text(turn["content"], "input_text", "output_text", "text");
+                if (turn["content"] == null) throw new ArgumentException("消息缺少文本内容。");
+                string content = Text(turn["content"], "input_text", "output_text", "text");
+                if (role is "system" or "developer")
+                {
+                    if (!string.IsNullOrWhiteSpace(content)) instructions.Add(content);
+                    turns.RemoveAt(i);
+                    continue;
+                }
+                i++;
             }
+            if (pending.Count > 0) throw new ArgumentException("历史工具调用缺少执行结果。");
+            if (turns.Count == 0) throw new ArgumentException("Responses input 不能为空。");
         }
         else throw new ArgumentException("Responses input 应为文本或消息数组。");
 
@@ -317,11 +369,63 @@ public static class DeepAiProtocol
         else if (source["tool_choice"] != null) throw new ArgumentException("tool_choice 格式无效。");
 
         if (source["parallel_tool_calls"] != null) source["parallel_tool_calls"]!.GetValue<bool>();
-        if (string.IsNullOrWhiteSpace(source["instructions"]?.GetValue<string>()))
-            source["instructions"] = "You are a helpful assistant.";
+        source["instructions"] = instructions.Count > 0 ? string.Join("\n\n", instructions) : "You are a helpful assistant.";
+        var include = source["include"] as JsonArray ?? new JsonArray();
+        if (!include.Any(v => v?.ToString() == "reasoning.encrypted_content")) include.Add("reasoning.encrypted_content");
+        if (source["include"] == null) source["include"] = include;
         source["store"] = false;
         source["stream"] = true;
         return source;
+    }
+
+    public static void ValidateNativeResponse(JsonObject request, JsonObject response, IReadOnlyList<JsonObject>? streamFrames = null)
+    {
+        if (response["status"]?.ToString() is not ("completed" or "incomplete") || response["output"] is not JsonArray output)
+            throw new UpstreamException(502, "DeepAI Code Responses 回复未完成，本次请求未计为成功。");
+        var allowed = new HashSet<string>((request["tools"] as JsonArray ?? []).Where(t => t?["type"]?.ToString() == "function").Select(t => t?["name"]?.ToString() ?? ""), StringComparer.Ordinal);
+        var text = new StringBuilder();
+        var calls = new List<DeepAiCall>();
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in output)
+        {
+            if (item is not JsonObject obj) continue;
+            string? type = obj["type"]?.ToString();
+            if (type == "message" && obj["content"] is JsonArray blocks)
+            {
+                foreach (var block in blocks)
+                    if (block?["type"]?.ToString() == "output_text") text.Append(block["text"]?.ToString());
+            }
+            if (type != "function_call") continue;
+            string id = obj["call_id"]?.ToString() ?? "", name = obj["name"]?.ToString() ?? "", arguments = obj["arguments"]?.ToString() ?? "";
+            if (!Identifier(id) || !seenIds.Add(id) || !allowed.Contains(name))
+                throw new UpstreamException(502, "DeepAI Code 返回了无效或未声明的工具调用。");
+            try { arguments = Arguments(arguments); }
+            catch (Exception ex) when (ex is JsonException or ArgumentException)
+            {
+                throw new UpstreamException(502, "DeepAI Code 返回的工具参数无效，未发送给客户端执行。");
+            }
+            calls.Add(new(id, name, arguments));
+        }
+        if (calls.Count > 16 || request["parallel_tool_calls"]?.ToString() == "false" && calls.Count > 1)
+            throw new UpstreamException(502, "DeepAI Code 返回的工具调用数量超过允许范围。");
+        var choice = request["tool_choice"];
+        if (choice?.ToString() == "none" && calls.Count > 0 || choice?.ToString() == "required" && calls.Count == 0 || choice is JsonObject selected && (calls.Count == 0 || calls.Any(c => c.Name != selected["name"]?.ToString())))
+            throw new UpstreamException(502, "DeepAI Code 返回的工具调用未遵循本次 tool_choice。");
+        if (text.Length == 0 && calls.Count == 0)
+            throw new UpstreamException(502, "DeepAI Code 未返回文本或工具调用。");
+        if (streamFrames != null)
+        {
+            var validPairs = calls.ToDictionary(c => c.Id, c => c.Name, StringComparer.Ordinal);
+            foreach (var frame in streamFrames)
+            {
+                string? eventType = frame["type"]?.ToString();
+                if (eventType is not ("response.output_item.added" or "response.output_item.done")) continue;
+                if (frame["item"] is not JsonObject item || item["type"]?.ToString() != "function_call") continue;
+                string id = item["call_id"]?.ToString() ?? "", name = item["name"]?.ToString() ?? "";
+                if (!validPairs.TryGetValue(id, out string? expectedName) || expectedName != name)
+                    throw new UpstreamException(502, "DeepAI Code 流式事件包含未校验的工具调用。");
+            }
+        }
     }
 
     public static JsonObject ResponsesToChat(JsonElement input, IReadOnlyList<DeepAiModel> catalog)

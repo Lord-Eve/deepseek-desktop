@@ -194,7 +194,7 @@ public static class LogRedactor
         foreach (var secret in secrets) line = line.Replace(secret, "[已隐藏]", StringComparison.Ordinal);
         line = System.Text.RegularExpressions.Regex.Replace(line, @"\x1B\[[0-?]*[ -/]*[@-~]", "");
         // Avoid retaining upstream authorization material not present in the saved settings.
-        if (System.Text.RegularExpressions.Regex.IsMatch(line, @"(?i)(bearer\s|access_token|refresh_token|authorization\s*[:=]|api[-_]?key\s*[:=]|jwt_secret)")) return "[后端日志含认证字段，已隐藏整行]";
+        if (System.Text.RegularExpressions.Regex.IsMatch(line, @"(?i)(bearer\s|access_token|refresh_token|authorization\s*[:=]|api[-_]?key[""']?\s*[:=]|jwt_secret)")) return "[后端日志含认证字段，已隐藏整行]";
         return line;
     }
 }

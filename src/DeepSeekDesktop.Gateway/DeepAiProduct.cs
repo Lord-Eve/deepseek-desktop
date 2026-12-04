@@ -1,6 +1,7 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
-using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -56,13 +57,18 @@ public sealed record DeepAiProduct(string Endpoint = DeepAiProduct.DefaultEndpoi
 
 public static class DeepAiMachine
 {
+    private const uint RsmbSignature = 0x52534D42; // 'RSMB'
+    private const uint RrfRtRegSz = 0x00000002;
+    private const uint RrfSubkeyWow6464Key = 0x00010000;
+    private static readonly IntPtr HkeyLocalMachine = new(unchecked((int)0x80000002));
+
     private static readonly HashSet<string> PlaceholderUuids = new(StringComparer.OrdinalIgnoreCase)
     {
         "00000000-0000-0000-0000-000000000000",
         "ffffffff-ffff-ffff-ffff-ffffffffffff",
         "03000200-0400-0500-0006-000700080009"
     };
-    private static readonly Lazy<string> Cached = new(DetectCore, LazyThreadSafetyMode.ExecutionAndPublication);
+    private static readonly Lazy<Task<string>> Cached = new(() => Task.Run(DetectCoreAsync), LazyThreadSafetyMode.ExecutionAndPublication);
 
     public static bool IsPlaceholderUuid(string raw) => PlaceholderUuids.Contains((raw ?? "").Trim());
 
@@ -73,21 +79,16 @@ public static class DeepAiMachine
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant();
     }
 
-    public static string Detect() => Cached.Value;
+    public static Task<string> DetectAsync(CancellationToken cancellation = default) => Cached.Value.WaitAsync(cancellation);
 
-    private static string DetectCore()
+    private static async Task<string> DetectCoreAsync()
     {
         if (OperatingSystem.IsWindows())
         {
-            string? uuid = Run("powershell", "-NoProfile -NonInteractive -Command \"(Get-CimInstance Win32_ComputerSystemProduct).UUID\"");
-            if (!string.IsNullOrWhiteSpace(uuid) && !IsPlaceholderUuid(uuid)) return Fingerprint(uuid);
-            string? reg = Run("reg", @"query HKLM\SOFTWARE\Microsoft\Cryptography /v MachineGuid");
-            if (!string.IsNullOrWhiteSpace(reg))
-            {
-                var match = Regex.Match(reg, @"MachineGuid\s+REG_SZ\s+(\S+)", RegexOptions.IgnoreCase);
-                if (match.Success) return Fingerprint(match.Groups[1].Value);
-            }
-            return "";
+            string? smbios = ReadWindowsSmbiosUuid();
+            if (!string.IsNullOrWhiteSpace(smbios) && !IsPlaceholderUuid(smbios)) return Fingerprint(smbios);
+            string? machineGuid = ReadWindowsMachineGuid();
+            return string.IsNullOrWhiteSpace(machineGuid) ? "" : Fingerprint(machineGuid);
         }
         if (OperatingSystem.IsLinux())
         {
@@ -96,7 +97,7 @@ public static class DeepAiMachine
                 try
                 {
                     if (!File.Exists(path)) continue;
-                    string raw = File.ReadAllText(path).Trim();
+                    string raw = (await File.ReadAllTextAsync(path)).Trim();
                     if (raw.Length > 0 && !IsPlaceholderUuid(raw)) return Fingerprint(raw);
                 }
                 catch (IOException) { }
@@ -106,7 +107,7 @@ public static class DeepAiMachine
         }
         if (OperatingSystem.IsMacOS())
         {
-            string? output = Run("ioreg", "-rd1 -c IOPlatformExpertDevice");
+            string? output = await RunProcessAsync("ioreg", "-rd1 -c IOPlatformExpertDevice", TimeSpan.FromSeconds(4));
             if (!string.IsNullOrWhiteSpace(output))
             {
                 var match = Regex.Match(output, "\"IOPlatformUUID\"\\s*=\\s*\"([^\"]+)\"");
@@ -116,8 +117,69 @@ public static class DeepAiMachine
         return "";
     }
 
-    private static string? Run(string fileName, string arguments)
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetSystemFirmwareTable(uint firmwareTableProviderSignature, uint firmwareTableId, byte[]? firmwareTableBuffer, uint bufferSize);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegGetValueW(IntPtr hkey, string lpSubKey, string lpValue, uint dwFlags, out uint pdwType, char[]? pvData, ref uint pcbData);
+
+    private static string? ReadWindowsSmbiosUuid()
     {
+        try
+        {
+            uint size = GetSystemFirmwareTable(RsmbSignature, 0, null, 0);
+            if (size is < 8 or > 16 * 1024 * 1024) return null;
+            byte[] buffer = new byte[size];
+            uint written = GetSystemFirmwareTable(RsmbSignature, 0, buffer, size);
+            if (written != size) return null;
+            return ParseSmbiosSystemUuid(buffer);
+        }
+        catch { return null; }
+    }
+
+    public static string? ParseSmbiosSystemUuid(ReadOnlySpan<byte> raw)
+    {
+        if (raw.Length < 8) return null;
+        byte major = raw[1], minor = raw[2];
+        bool bigEndian = major < 2 || major == 2 && minor < 6;
+        uint tableLength = BinaryPrimitives.ReadUInt32LittleEndian(raw.Slice(4, 4));
+        int end = (int)Math.Min((long)raw.Length, 8L + tableLength);
+        int pos = 8;
+        while (pos + 4 <= end)
+        {
+            byte type = raw[pos];
+            byte length = raw[pos + 1];
+            if (length < 4 || pos + length > end) break;
+            if (type == 1 && length >= 24)
+                return new Guid(raw.Slice(pos + 8, 16), bigEndian).ToString("D");
+            if (type == 127) break;
+            int next = pos + length;
+            while (next + 1 < end && (raw[next] != 0 || raw[next + 1] != 0)) next++;
+            if (next + 1 >= end) break;
+            pos = next + 2;
+        }
+        return null;
+    }
+
+    private static string? ReadWindowsMachineGuid()
+    {
+        try
+        {
+            uint size = 0;
+            int status = RegGetValueW(HkeyLocalMachine, @"SOFTWARE\Microsoft\Cryptography", "MachineGuid", RrfRtRegSz | RrfSubkeyWow6464Key, out _, null, ref size);
+            if (status != 0 || size is 0 or > 4096) return null;
+            char[] buffer = new char[(size + 1) / 2];
+            status = RegGetValueW(HkeyLocalMachine, @"SOFTWARE\Microsoft\Cryptography", "MachineGuid", RrfRtRegSz | RrfSubkeyWow6464Key, out _, buffer, ref size);
+            if (status != 0) return null;
+            int chars = (int)Math.Min(buffer.Length, size / 2);
+            return new string(buffer, 0, chars).TrimEnd('\0').Trim();
+        }
+        catch { return null; }
+    }
+
+    private static async Task<string?> RunProcessAsync(string fileName, string arguments, TimeSpan timeout)
+    {
+        using var cts = new CancellationTokenSource(timeout);
         try
         {
             using var process = new Process
@@ -131,9 +193,20 @@ public static class DeepAiMachine
                 }
             };
             if (!process.Start()) return null;
-            string output = process.StandardOutput.ReadToEnd();
-            if (!process.WaitForExit(4000)) { try { process.Kill(true); } catch { } return null; }
-            return process.ExitCode == 0 ? output.Trim() : null;
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(cts.Token);
+            var stderrTask = process.StandardError.ReadToEndAsync(cts.Token);
+            try
+            {
+                await process.WaitForExitAsync(cts.Token);
+                string stdout = await stdoutTask;
+                _ = await stderrTask;
+                return process.ExitCode == 0 ? stdout.Trim() : null;
+            }
+            catch (OperationCanceledException)
+            {
+                try { if (!process.HasExited) process.Kill(true); } catch { }
+                return null;
+            }
         }
         catch { return null; }
     }
@@ -248,7 +321,7 @@ internal static class DeepAiHttp
             return new(429, "DeepAI Code 今日额度状态查询次数已达上限（check_in_refused），请次日再试；对话不受影响。");
         if (normalized == "machine_required")
             return new(400, "DeepAI Code 计量模型要求本机设备指纹（machine_required），未能读取本机 UUID。");
-        if (status == 409 && normalized == "session_busy")
+        if (normalized == "session_busy" || status == 409)
             return new(429, "DeepAI Code 上游会话繁忙（session_busy），请稍后重试。");
         if (bodyRejected)
             return new(400, "DeepAI Code 上游拒绝了当前请求体格式，请检查消息内容或模型选择。");

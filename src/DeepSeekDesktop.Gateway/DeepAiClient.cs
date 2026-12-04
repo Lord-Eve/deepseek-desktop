@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Net;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
@@ -14,21 +13,19 @@ public sealed class DeepAiClient(HttpClient http, Account account, DeepAiProduct
 {
     private readonly DeepAiProduct product = product ?? new DeepAiProduct();
     private readonly string instanceId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-    private readonly string fingerprint = machineFingerprint ?? DeepAiMachine.Detect();
+    private readonly string? explicitFingerprint = machineFingerprint;
 
-    private HttpRequestMessage CreateRequest(HttpMethod method, string path)
-        => product.Request(method, path, account.AccessToken, instanceId, fingerprint);
-
-    private async Task<HttpResponseMessage> SendRawAsync(Func<HttpRequestMessage> create, CancellationToken cancellation)
+    private async Task<HttpResponseMessage> SendRawAsync(Func<string, HttpRequestMessage> create, CancellationToken cancellation)
     {
-        using var request = create();
+        string fingerprint = explicitFingerprint ?? await DeepAiMachine.DetectAsync(cancellation);
+        using var request = create(fingerprint);
         try { return await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation); }
         catch (HttpRequestException) { throw new UpstreamException(502, "DeepAI Code 上游连接失败，请检查网络。"); }
     }
 
     public async Task<IReadOnlyList<DeepAiModel>> FetchModelsAsync(CancellationToken cancellation)
     {
-        using var response = await SendRawAsync(() => CreateRequest(HttpMethod.Get, "/models"), cancellation);
+        using var response = await SendRawAsync(fp => product.Request(HttpMethod.Get, "/models", account.AccessToken, instanceId, fp), cancellation);
         if (!response.IsSuccessStatusCode) throw (await DeepAiHttp.ReadErrorAsync(response, cancellation)).Exception;
         using var json = await DeepAiHttp.ReadJsonAsync(response, cancellation);
         var models = ParseModels(json.RootElement);
@@ -74,7 +71,7 @@ public sealed class DeepAiClient(HttpClient http, Account account, DeepAiProduct
     // Strictly on-demand balance query (never called automatically in background or before chat).
     public async Task<DeepAiBalance> FetchBalanceAsync(CancellationToken cancellation)
     {
-        using var response = await SendRawAsync(() => CreateRequest(HttpMethod.Get, "/theos"), cancellation);
+        using var response = await SendRawAsync(fp => product.Request(HttpMethod.Get, "/theos", account.AccessToken, instanceId, fp), cancellation);
         if (!response.IsSuccessStatusCode) throw (await DeepAiHttp.ReadErrorAsync(response, cancellation)).Exception;
         using var json = await DeepAiHttp.ReadJsonAsync(response, cancellation);
         var root = json.RootElement;
@@ -100,9 +97,9 @@ public sealed class DeepAiClient(HttpClient http, Account account, DeepAiProduct
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 string payloadText = body.ToJsonString();
-                response = await SendRawAsync(() =>
+                response = await SendRawAsync(fp =>
                 {
-                    var message = CreateRequest(HttpMethod.Post, "/chat/completions");
+                    var message = product.Request(HttpMethod.Post, "/chat/completions", account.AccessToken, instanceId, fp);
                     message.Headers.Accept.Clear();
                     message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
                     message.Content = new StringContent(payloadText, Encoding.UTF8, "application/json");
@@ -114,8 +111,12 @@ public sealed class DeepAiClient(HttpClient http, Account account, DeepAiProduct
                 response = null;
                 if (attempt == 0 && error.BodyRejected)
                 {
-                    body = DeepAiProtocol.SanitizeDesktopChat(body);
-                    continue;
+                    var sanitized = DeepAiProtocol.SanitizeDesktopChat(body);
+                    if (sanitized.ToJsonString() != payloadText)
+                    {
+                        body = sanitized;
+                        continue;
+                    }
                 }
                 throw error.Exception;
             }
@@ -149,9 +150,9 @@ public sealed class DeepAiClient(HttpClient http, Account account, DeepAiProduct
                     JsonObject frame;
                     try { frame = JsonNode.Parse(payload) as JsonObject ?? throw new JsonException(); }
                     catch (JsonException) { throw new UpstreamException(502, "DeepAI Code 返回了无效的对话数据帧。"); }
-                    if (frame.ContainsKey("error"))
+                    if (frame["error"] is JsonNode errorNode)
                     {
-                        string code = frame["error"] is JsonObject err ? err["code"]?.ToString() ?? "" : "";
+                        string code = errorNode is JsonObject err ? err["code"]?.ToString() ?? "" : "";
                         throw DeepAiHttp.MapFailure(502, code);
                     }
                     if (frame["choices"] is JsonArray choices)
@@ -178,9 +179,9 @@ public sealed class DeepAiClient(HttpClient http, Account account, DeepAiProduct
         if (string.IsNullOrWhiteSpace(body["instructions"]?.GetValue<string>()))
             body["instructions"] = "You are a helpful assistant.";
         string payloadText = body.ToJsonString();
-        using var response = await SendRawAsync(() =>
+        using var response = await SendRawAsync(fp =>
         {
-            var message = CreateRequest(HttpMethod.Post, "/responses");
+            var message = product.Request(HttpMethod.Post, "/responses", account.AccessToken, instanceId, fp);
             message.Headers.Accept.Clear();
             message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
             message.Content = new StringContent(payloadText, Encoding.UTF8, "application/json");
@@ -217,9 +218,10 @@ public sealed class DeepAiClient(HttpClient http, Account account, DeepAiProduct
                 try { frame = JsonNode.Parse(payload) as JsonObject ?? throw new JsonException(); }
                 catch (JsonException) { throw new UpstreamException(502, "DeepAI Code 返回了无效的 Responses 数据帧。"); }
                 string? type = frame["type"]?.ToString();
-                if (type is "error" or "response.failed" || frame.ContainsKey("error") && frame["error"] is not null)
+                JsonNode? errorNode = frame["error"] ?? (frame["response"] as JsonObject)?["error"];
+                if (type is "error" or "response.failed" || errorNode is not null)
                 {
-                    string code = frame["error"] is JsonObject err ? err["code"]?.ToString() ?? "" : "";
+                    string code = errorNode is JsonObject err ? err["code"]?.ToString() ?? "" : "";
                     throw DeepAiHttp.MapFailure(502, code);
                 }
                 if (type is "response.completed" or "response.incomplete") completed = true;

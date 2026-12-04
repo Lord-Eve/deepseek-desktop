@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Logging;
 
 namespace DeepSeekDesktop.Gateway;
@@ -14,13 +15,35 @@ public sealed class DeepAiLoginInput : IDisposable
 {
     private readonly TaskCompletionSource<string> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenRegistration cancellation;
-    internal DeepAiLoginInput(CancellationToken token) => cancellation = token.Register(() => completion.TrySetCanceled(token));
+    private readonly string expectedState;
+    internal DeepAiLoginInput(CancellationToken token, string expectedState = "")
+    {
+        this.expectedState = expectedState;
+        cancellation = token.Register(() => completion.TrySetCanceled(token));
+    }
     internal Task<string> Code => completion.Task;
     public bool CanSubmit => !completion.Task.IsCompleted;
-    public bool SubmitCode(string code)
+    public bool SubmitCode(string raw)
     {
-        code = (code ?? "").Trim();
-        return code.Length is > 0 and <= 4096 && code.All(c => c is >= '!' and <= '~') && completion.TrySetResult(code);
+        string text = (raw ?? "").Trim();
+        if (text.Length is 0 or > 8192) return false;
+        if (text.Contains("://", StringComparison.Ordinal) || text.Contains('?') || text.Contains("code=", StringComparison.OrdinalIgnoreCase))
+        {
+            string query;
+            if (Uri.TryCreate(text, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https") query = uri.Query;
+            else if (text.IndexOf('?') is int qIndex and >= 0) query = text[qIndex..];
+            else query = "?" + text.TrimStart('?');
+            var parsed = QueryHelpers.ParseQuery(query);
+            if (!parsed.TryGetValue("code", out var codeValues)) return false;
+            if (parsed.TryGetValue("state", out var stateValues) && expectedState.Length > 0)
+            {
+                byte[] got = Encoding.UTF8.GetBytes(stateValues.ToString().Trim());
+                byte[] expected = Encoding.UTF8.GetBytes(expectedState);
+                if (got.Length != expected.Length || !CryptographicOperations.FixedTimeEquals(got, expected)) return false;
+            }
+            text = codeValues.ToString().Trim();
+        }
+        return text.Length is > 0 and <= 4096 && text.All(c => c is >= '!' and <= '~') && completion.TrySetResult(text);
     }
     internal void Reject() => completion.TrySetException(new UpstreamException(401, "DeepAI Code 登录未获授权，请重试。"));
     public void Dispose() { completion.TrySetCanceled(); cancellation.Dispose(); }
@@ -63,14 +86,15 @@ public sealed class DeepAiOAuth(HttpClient http, DeepAiProduct? product = null, 
         if (code.Length is 0 or > 4096 || code.Any(c => c < 33 || c > 126))
             throw new UpstreamException(400, "DeepAI Code 授权码格式无效。");
         var payload = new Dictionary<string, string> { ["code"] = code };
-        bool recoverable = !string.IsNullOrEmpty(verifier);
-        if (recoverable) payload["code_verifier"] = verifier;
+        bool usingV2 = !string.IsNullOrEmpty(verifier);
+        if (usingV2) payload["code_verifier"] = verifier;
         string bodyText = JsonSerializer.Serialize(payload);
 
-        for (int attempt = 0; ; attempt++)
+        int v2Attempts = 0;
+        while (true)
         {
             cancellation.ThrowIfCancellationRequested();
-            string path = recoverable ? "/desktop_auth/exchange/v2/" : "/desktop_auth/exchange/";
+            string path = usingV2 ? "/desktop_auth/exchange/v2/" : "/desktop_auth/exchange/";
             using var request = new HttpRequestMessage(HttpMethod.Post, product.ModelUrl(path));
             request.Headers.TryAddWithoutValidation("User-Agent", "node");
             request.Headers.TryAddWithoutValidation("Accept", "*/*");
@@ -84,19 +108,19 @@ public sealed class DeepAiOAuth(HttpClient http, DeepAiProduct? product = null, 
             }
             catch (HttpRequestException)
             {
-                if (recoverable && attempt < 2) { await WaitBackoffAsync(attempt, cancellation); continue; }
+                if (usingV2 && v2Attempts < 2) { await WaitBackoffAsync(v2Attempts++, cancellation); continue; }
                 throw new UpstreamException(502, "DeepAI Code 登录服务连接失败，请检查网络。");
             }
             using (response)
             {
-                if (recoverable && attempt == 0 && response.StatusCode == HttpStatusCode.NotFound)
+                if (usingV2 && response.StatusCode == HttpStatusCode.NotFound)
                 {
-                    recoverable = false;
+                    usingV2 = false;
                     continue;
                 }
-                if (recoverable && attempt < 2 && response.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.InternalServerError or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)
+                if (usingV2 && v2Attempts < 2 && response.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.InternalServerError or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)
                 {
-                    await WaitBackoffAsync(attempt, cancellation);
+                    await WaitBackoffAsync(v2Attempts++, cancellation);
                     continue;
                 }
                 if (!response.IsSuccessStatusCode)
@@ -157,7 +181,7 @@ public sealed class DeepAiOAuth(HttpClient http, DeepAiProduct? product = null, 
         // DeepAI rejects short state values (< 64 hex) with 400 Invalid desktop sign-in request.
         string state = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
         var (verifier, challenge) = NewPkce();
-        using var input = new DeepAiLoginInput(timeout.Token);
+        using var input = new DeepAiLoginInput(timeout.Token, state);
 
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [], ContentRootPath = AppContext.BaseDirectory });
         builder.Logging.ClearProviders();

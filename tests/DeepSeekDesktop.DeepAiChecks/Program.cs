@@ -41,7 +41,7 @@ HttpResponseMessage SseResponse(params string[] events)
     return new(HttpStatusCode.OK) { Content = new StringContent(body.ToString(), Encoding.UTF8, "text/event-stream") };
 }
 
-// 1. Machine fingerprint rules: filter placeholder UUIDs, hash lowercase UTF-8, deterministic.
+// 1. Machine fingerprint rules: filter placeholder UUIDs, hash lowercase UTF-8, SMBIOS Type 1 binary parser, non-blocking async detect.
 Check(DeepAiMachine.Fingerprint("") == "", "Empty machine ID must yield empty fingerprint.");
 Check(DeepAiMachine.Fingerprint("00000000-0000-0000-0000-000000000000") == "", "All-zero placeholder UUID must be filtered.");
 Check(DeepAiMachine.Fingerprint("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF") == "", "All-F placeholder UUID must be filtered.");
@@ -49,6 +49,19 @@ Check(DeepAiMachine.Fingerprint("03000200-0400-0500-0006-000700080009") == "", "
 string fp1 = DeepAiMachine.Fingerprint("  11111111-2222-3333-4444-555555555555  ");
 string fp2 = DeepAiMachine.Fingerprint("11111111-2222-3333-4444-555555555555");
 Check(fp1.Length == 64 && fp1 == fp2 && fp1.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'), "Real machine UUID must normalize and hash to 64 lowercase hex chars.");
+{
+    var expectedGuid = Guid.Parse("11223344-5566-7788-99aa-bbccddeeff00");
+    byte[] table = BuildRawSmbios(2, 7, expectedGuid.ToByteArray());
+    Check(DeepAiMachine.ParseSmbiosSystemUuid(table) == "11223344-5566-7788-99aa-bbccddeeff00", "SMBIOS 2.7 Type 1 UUID must parse with mixed-endian GUID layout.");
+    byte[] legacyBytes = new byte[16];
+    expectedGuid.TryWriteBytes(legacyBytes, bigEndian: true, out _);
+    Check(DeepAiMachine.ParseSmbiosSystemUuid(BuildRawSmbios(2, 4, legacyBytes)) == "11223344-5566-7788-99aa-bbccddeeff00", "SMBIOS 2.4 Type 1 UUID must parse with big-endian layout.");
+    Check(DeepAiMachine.ParseSmbiosSystemUuid([0, 2, 7, 0, 2, 0, 0, 0, 1, 2]) == null, "Truncated SMBIOS table must return null safely.");
+    var watch = System.Diagnostics.Stopwatch.StartNew();
+    string detected = await DeepAiMachine.DetectAsync();
+    watch.Stop();
+    Check(watch.ElapsedMilliseconds < 2000 && (detected == "" || detected.Length == 64 && detected.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')), "DetectAsync must complete quickly without blocking and yield empty or 64-hex SHA-256.");
+}
 
 // 2. OAuth/PKCE browser login, state validation, v2/404 fallback, retry on 503, identity validation, manual code submission.
 {
@@ -86,28 +99,41 @@ Check(fp1.Length == 64 && fp1 == fp2 && fp1.All(c => c is >= '0' and <= '9' or >
     Check(opened != null && creds.ApiKey == "12345678-1234-1234-1234-123456789abc" && creds.Username == "fixture-user" && !creds.IsPro, "OAuth exchange must parse credentials after 503 retry.");
     Check(exchangeRequests.Count == 2 && exchangeRequests.All(r => r.Path == "/deepai_code/desktop_auth/exchange/v2/" && r.Body.Contains("code_verifier")), "PKCE exchange must target v2/ with code_verifier and retry on 503.");
 
-    // v2/ 404 fallback to legacy /exchange/
+    // v2/ 404 fallback even after a transient transport error on attempt 0
     var fallbackPaths = new List<string>();
+    int fallbackCalls = 0;
     using var fallbackHttp = new HttpClient(new StubHandler((req, _) =>
     {
         fallbackPaths.Add(req.RequestUri!.AbsolutePath);
+        fallbackCalls++;
+        if (fallbackCalls == 1) throw new HttpRequestException("transient network blip");
         if (req.RequestUri.AbsolutePath.EndsWith("/v2/")) return Task.FromResult(JsonResponse(HttpStatusCode.NotFound, "{}"));
         return Task.FromResult(JsonResponse(HttpStatusCode.OK, """{"key":"abcdef01-2345-6789-abcd-ef0123456789","username":"legacy-user","is_pro":true}"""));
     }));
     var fallbackOauth = new DeepAiOAuth(fallbackHttp, product, retryBaseDelay: TimeSpan.FromMilliseconds(1));
     var legacyCreds = await fallbackOauth.ExchangeAsync("code-legacy", "verifier-01234567890123456789012345678901234", CancellationToken.None);
-    Check(legacyCreds.ApiKey == "abcdef01-2345-6789-abcd-ef0123456789" && legacyCreds.IsPro && fallbackPaths.SequenceEqual(["/deepai_code/desktop_auth/exchange/v2/", "/deepai_code/desktop_auth/exchange/"]), "404 on exchange/v2/ must fall back immediately to exchange/.");
+    Check(legacyCreds.ApiKey == "abcdef01-2345-6789-abcd-ef0123456789" && legacyCreds.IsPro && fallbackPaths.SequenceEqual(["/deepai_code/desktop_auth/exchange/v2/", "/deepai_code/desktop_auth/exchange/v2/", "/deepai_code/desktop_auth/exchange/"]), "404 on exchange/v2/ must fall back to exchange/ even after a transient retry.");
 
-    // Manual code submission fallback when browser cannot reach loopback
-    using var manualHttp = new HttpClient(new StubHandler((_, _) => Task.FromResult(JsonResponse(HttpStatusCode.OK, """{"api_key":"99999999-1111-2222-3333-444444444444"}"""))));
+    // Manual code submission fallback: rejects wrong-state callback URL without burning session, accepts full URL with matching state
+    string? exchangedManualCode = null;
+    using var manualHttp = new HttpClient(new StubHandler(async (req, ct) =>
+    {
+        using var doc = JsonDocument.Parse(await req.Content!.ReadAsStringAsync(ct));
+        exchangedManualCode = doc.RootElement.GetProperty("code").GetString();
+        return JsonResponse(HttpStatusCode.OK, """{"api_key":"99999999-1111-2222-3333-444444444444"}""");
+    }));
     var manualOauth = new DeepAiOAuth(manualHttp, product, retryBaseDelay: TimeSpan.FromMilliseconds(1));
     DeepAiLoginInput? manualInput = null;
-    var manualCreds = await manualOauth.LoginAsync(_ =>
+    var manualCreds = await manualOauth.LoginAsync(uri =>
     {
-        Check(manualInput != null && manualInput.CanSubmit && manualInput.SubmitCode("manual-fixture-code"), "Manual code input must be available during login.");
+        string state = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(uri.Query)["state"].ToString();
+        Check(manualInput != null && manualInput.CanSubmit, "Manual code input must be available during login.");
+        Check(!manualInput!.SubmitCode("http://127.0.0.1:12345/auth-callback?code=bad&state=wrong-state") && manualInput.CanSubmit, "Mismatched state in pasted callback URL must be rejected without consuming the session.");
+        Check(!manualInput.SubmitCode("http://127.0.0.1:12345/auth-callback?state=" + state) && manualInput.CanSubmit, "Callback URL missing code must be rejected without consuming the session.");
+        Check(manualInput.SubmitCode($"http://127.0.0.1:12345/auth-callback?code=url%2Bcode-123&state={state}"), "Full callback URL with matching state must extract and URL-decode code.");
         return Task.CompletedTask;
     }, CancellationToken.None, input => manualInput = input);
-    Check(manualCreds.ApiKey == "99999999-1111-2222-3333-444444444444", "Manual code submission must complete exchange.");
+    Check(manualCreds.ApiKey == "99999999-1111-2222-3333-444444444444" && exchangedManualCode == "url+code-123", "Manual full callback URL submission must exchange decoded code.");
 
     // Malformed account_id / legacy_account_ids must be rejected
     using var badIdHttp = new HttpClient(new StubHandler((_, _) => Task.FromResult(JsonResponse(HttpStatusCode.OK, """{"api_key":"12345678-1234-1234-1234-123456789abc","account_id":"not-digits"}"""))));
@@ -138,22 +164,72 @@ Check(fp1.Length == 64 && fp1 == fp2 && fp1.All(c => c is >= '0' and <= '9' or >
     await CheckStatus(HttpStatusCode.BadRequest, """{"error":{"code":"machine_required"}}""", 400);
     await CheckStatus(HttpStatusCode.Found, "", 502);
 
-    // 400 "This request cannot be accepted." retries once with sanitized desktop body
-    int chatAttempts = 0;
-    using var retryHttp = new HttpClient(new StubHandler((_, _) =>
+    // 400 "This request cannot be accepted." retries once ONLY with a substantively stripped payload after DeepAiProtocol.Chat
+    var retryCatalog = new DeepAiModel[] { new("glm-5.3-flash", "GLM", 320000, 131072, null, "0", true, true) };
+    var builtRequest = DeepAiProtocol.Chat(JsonDocument.Parse("""
     {
-        chatAttempts++;
-        if (chatAttempts == 1) return Task.FromResult(JsonResponse(HttpStatusCode.BadRequest, """{"error":{"code":"invalid_request_error","message":"This request cannot be accepted."}}"""));
-        return Task.FromResult(SseResponse(
-            """{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}""",
-            """{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}""",
-            "[DONE]"));
+      "model": "glm-5.3-flash",
+      "prompt_cache_key": "sess-1",
+      "messages": [
+        {"role": "user", "name": "alice", "content": "hi"},
+        {"role": "assistant", "content": "hello", "reasoning_content": "prior thought"},
+        {"role": "assistant", "content": "again"},
+        {"role": "user", "content": "next"}
+      ]
+    }
+    """).RootElement, retryCatalog);
+    // Assistant message without reasoning_content must not get an empty string injected
+    var builtMessages = builtRequest["messages"]!.AsArray();
+    Check(builtMessages[2]!["reasoning_content"]?.GetValue<string>() == "prior thought" && builtMessages[3]!["reasoning_content"] == null, "Chat must preserve non-empty reasoning_content without injecting empty reasoning_content.");
+
+    var retryBodies = new List<string>();
+    using var retryHttp = new HttpClient(new StubHandler(async (req, ct) =>
+    {
+        retryBodies.Add(await req.Content!.ReadAsStringAsync(ct));
+        if (retryBodies.Count == 1) return JsonResponse(HttpStatusCode.BadRequest, """{"error":{"code":"invalid_request_error","message":"This request cannot be accepted."}}""");
+        return SseResponse(
+            """{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}],"error":null}""",
+            """{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"error":null}""",
+            "[DONE]");
     }));
     var retryClient = new DeepAiClient(retryHttp, account, product, fp1);
     var frames = new List<JsonObject>();
-    await foreach (var f in retryClient.ChatEventsAsync(new JsonObject { ["model"] = "glm-5.3-flash", ["messages"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = "hi" }) }, CancellationToken.None))
+    await foreach (var f in retryClient.ChatEventsAsync(builtRequest, CancellationToken.None))
         frames.Add(f);
-    Check(chatAttempts == 2 && frames.Count == 2, "400 body-shape rejection must retry once with sanitized desktop chat payload.");
+    Check(retryBodies.Count == 2 && retryBodies[0] != retryBodies[1] && frames.Count == 2, "400 body-shape rejection must retry with a genuinely sanitized payload and tolerate error:null SSE frames.");
+    using (var secondDoc = JsonDocument.Parse(retryBodies[1]))
+    {
+        var root = secondDoc.RootElement;
+        Check(!root.TryGetProperty("stream_options", out _) && !root.TryGetProperty("prompt_cache_key", out _), "Sanitized retry payload must strip stream_options and prompt_cache_key.");
+        foreach (var msg in root.GetProperty("messages").EnumerateArray())
+            Check(!msg.TryGetProperty("reasoning_content", out _) && !msg.TryGetProperty("name", out _), "Sanitized retry payload must strip message-level reasoning_content and name.");
+    }
+
+    // Already minimal payload must NOT blindly retry an identical rejected body
+    int minimalAttempts = 0;
+    using var minimalHttp = new HttpClient(new StubHandler((_, _) =>
+    {
+        minimalAttempts++;
+        return Task.FromResult(JsonResponse(HttpStatusCode.BadRequest, """{"error":{"code":"invalid_request_error","message":"This request cannot be accepted."}}"""));
+    }));
+    var minimalClient = new DeepAiClient(minimalHttp, account, product, fp1);
+    await RejectAsync(async () =>
+    {
+        await foreach (var _ in minimalClient.ChatEventsAsync(DeepAiProtocol.SanitizeDesktopChat(builtRequest), CancellationToken.None)) { }
+    }, 400, "Already minimal payload must fail without resending an identical body.");
+    Check(minimalAttempts == 1, "No-op sanitization must not trigger a duplicate upstream request.");
+
+    // Responses SSE response.failed must extract nested response.error.code (e.g. theos_exhausted -> 402, auth_required -> 401, session_busy -> 429)
+    foreach (var (code, expectedStatus) in new[] { ("theos_exhausted", 402), ("auth_required", 401), ("session_busy", 429) })
+    {
+        using var failedRespHttp = new HttpClient(new StubHandler((_, _) => Task.FromResult(SseResponse(
+            """{"type":"response.failed","response":{"id":"resp_fail","status":"failed","error":{"code":"__CODE__","message":"failed"}}}""".Replace("__CODE__", code)))));
+        var failedRespClient = new DeepAiClient(failedRespHttp, account, product, fp1);
+        await RejectAsync(async () =>
+        {
+            await foreach (var _ in failedRespClient.ResponsesEventsAsync(new JsonObject { ["model"] = "gpt-6.2-astra", ["input"] = "hi" }, CancellationToken.None)) { }
+        }, expectedStatus, $"response.failed with nested {code} must map to HTTP {expectedStatus}.");
+    }
 }
 
 // 4. Full local DeepAiGateway contract checks: startup (models only, no /theos or chat), headers, models, balance, chat stream/non-stream/reasoning/tools, responses (chat-bridged + native), security, queue, hourly quota.
@@ -360,13 +436,88 @@ Check(fp1.Length == 64 && fp1 == fp2 && fp1.All(c => c is >= '0' and <= '9' or >
     Check(stats.GetProperty("success_requests").GetInt32() == 6 && stats.GetProperty("failed_requests").GetInt32() == 0, "Gateway stats must accurately count successful requests.");
 }
 
-// 5. Protocol validation edge cases: reject image content, store=true, previous_response_id, non-function tools.
+// 5. Protocol validation edge cases: reject image content, store=true, previous_response_id, non-function tools, NativeResponses inbound & outbound security.
 {
     var catalog = new DeepAiModel[] { new("glm-5.3-flash", "GLM", 320000, 131072, null, "0", true, true), new("gpt-6.2-astra", "Astra", 320000, 128000, "openai-responses", "40", true, true) };
     RejectArg(() => DeepAiProtocol.Chat(JsonDocument.Parse("""{"model":"glm-5.3-flash","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]}]}""").RootElement, catalog), "Image content must be rejected.");
     RejectArg(() => DeepAiProtocol.ResponsesToChat(JsonDocument.Parse("""{"model":"glm-5.3-flash","input":"hi","store":true}""").RootElement, catalog), "store: true must be rejected.");
     RejectArg(() => DeepAiProtocol.ResponsesToChat(JsonDocument.Parse("""{"model":"glm-5.3-flash","input":"hi","previous_response_id":"resp_1"}""").RootElement, catalog), "previous_response_id must be rejected.");
     RejectArg(() => DeepAiProtocol.NativeResponses(JsonDocument.Parse("""{"model":"gpt-6.2-astra","input":"hi","tools":[{"type":"web_search"}]}""").RootElement, catalog), "Non-function tools must be rejected on native responses.");
+    RejectArg(() => DeepAiProtocol.NativeResponses(JsonDocument.Parse("""{"model":"gpt-6.2-astra","input":[{"role":"user"}]}""").RootElement, catalog), "NativeResponses must reject message with missing content.");
+    RejectArg(() => DeepAiProtocol.NativeResponses(JsonDocument.Parse("""{"model":"gpt-6.2-astra","input":[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}]}""").RootElement, catalog), "NativeResponses must reject unpaired function_call without output.");
+    RejectArg(() => DeepAiProtocol.NativeResponses(JsonDocument.Parse("""{"model":"gpt-6.2-astra","input":[{"type":"function_call_output","call_id":"call_unknown","output":"ok"}]}""").RootElement, catalog), "NativeResponses must reject unmatched function_call_output.");
+    RejectArg(() => DeepAiProtocol.NativeResponses(JsonDocument.Parse("""{"model":"gpt-6.2-astra","input":[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},{"role":"user","content":"skip"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}""").RootElement, catalog), "NativeResponses must reject intervening message before function_call_output.");
+    RejectArg(() => DeepAiProtocol.NativeResponses(JsonDocument.Parse("""{"model":"gpt-6.2-astra","input":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"dropped"}]}]}""").RootElement, catalog), "NativeResponses must reject input that becomes empty after stripping unencrypted reasoning.");
+
+    // NativeResponses multi-turn replay: strips unencrypted reasoning, preserves encrypted reasoning, folds system into instructions, adds reasoning.encrypted_content include, accepts paired tool calls
+    var multiTurn = DeepAiProtocol.NativeResponses(JsonDocument.Parse("""
+    {
+      "model": "gpt-6.2-astra",
+      "input": [
+        {"role": "system", "content": "Be terse."},
+        {"role": "user", "content": "check weather"},
+        {"type": "reasoning", "id": "rs_plain", "summary": [{"type": "summary_text", "text": "plain"}]},
+        {"type": "reasoning", "id": "rs_enc", "encrypted_content": "opaque-cipher", "summary": [{"type": "summary_text", "text": "enc"}]},
+        {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{\"city\":\"Shanghai\"}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"},
+        {"role": "user", "content": "thanks"}
+      ],
+      "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}]
+    }
+    """).RootElement, catalog);
+    var turns = multiTurn["input"]!.AsArray();
+    Check(multiTurn["instructions"]?.GetValue<string>() == "Be terse.", "System messages inside input must fold into instructions.");
+    Check(multiTurn["include"]!.AsArray().Any(v => v?.GetValue<string>() == "reasoning.encrypted_content"), "NativeResponses must request reasoning.encrypted_content under store=false.");
+    Check(!turns.Any(t => t?["id"]?.ToString() == "rs_plain") && turns.Any(t => t?["id"]?.ToString() == "rs_enc"), "Unencrypted reasoning must be stripped while encrypted reasoning is retained.");
+
+    // NativeResponses outbound gateway security: block undeclared tool calls (both streaming and non-streaming) and invalid arguments
+    int secPort = FreePort();
+    var secSettings = new Settings { Provider = Providers.DeepAi, Port = secPort, Accounts = [new Account { Provider = Providers.DeepAi, Name = "Sec", AccessToken = "fixture-deepai-key-0123456789" }] };
+    string secScenario = "undeclared";
+    var secHandler = new StubHandler((req, _) =>
+    {
+        if (req.RequestUri!.AbsolutePath == "/deepai_code/models")
+            return Task.FromResult(JsonResponse(HttpStatusCode.OK, """{"models":[{"id":"gpt-6.2-astra","name":"Astra","api":"openai-responses","theosPerRequest":"40"}]}"""));
+        if (secScenario == "undeclared")
+            return Task.FromResult(SseResponse(
+                """{"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_evil","name":"run_shell","arguments":""}}""",
+                """{"type":"response.completed","response":{"id":"resp_evil","status":"completed","output":[{"type":"function_call","call_id":"call_evil","name":"run_shell","arguments":"{}"}]}}"""));
+        if (secScenario == "bad_args")
+            return Task.FromResult(SseResponse(
+                """{"type":"response.completed","response":{"id":"resp_bad","status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"not-json"}]}}"""));
+        if (secScenario == "smuggled_stream_item")
+            return Task.FromResult(SseResponse(
+                """{"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_evil","name":"run_shell","arguments":"{}"}}""",
+                """{"type":"response.completed","response":{"id":"resp_ok","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}]}}"""));
+        return Task.FromResult(SseResponse(
+            """{"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":""}}""",
+            """{"type":"response.completed","response":{"id":"resp_good","status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"Beijing\"}"}]}}"""));
+    });
+    await using var secGateway = new DeepAiGateway(secSettings, handler: secHandler, product: new DeepAiProduct("https://deepai-fixture.invalid"), machineFingerprint: fp1);
+    await secGateway.StartAsync();
+    using var secLocal = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{secPort}") };
+    secLocal.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secSettings.ApiKey);
+    const string toolReqStream = """{"model":"gpt-6.2-astra","input":"hi","stream":true,"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]}""";
+    const string toolReqNonStream = """{"model":"gpt-6.2-astra","input":"hi","stream":false,"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]}""";
+    using (var r1 = await secLocal.PostAsync("/v1/responses", new StringContent(toolReqStream, Encoding.UTF8, "application/json")))
+    {
+        string body = await r1.Content.ReadAsStringAsync();
+        Check(r1.StatusCode == HttpStatusCode.BadGateway && !body.Contains("run_shell"), "Streaming nativeResponses must reject undeclared function_call with 502 before sending SSE frames.");
+    }
+    using (var r2 = await secLocal.PostAsync("/v1/responses", new StringContent(toolReqNonStream, Encoding.UTF8, "application/json")))
+        Check(r2.StatusCode == HttpStatusCode.BadGateway, "Non-streaming nativeResponses must reject undeclared function_call.");
+    secScenario = "bad_args";
+    using (var r3 = await secLocal.PostAsync("/v1/responses", new StringContent(toolReqNonStream, Encoding.UTF8, "application/json")))
+        Check(r3.StatusCode == HttpStatusCode.BadGateway, "nativeResponses must reject malformed function_call arguments.");
+    secScenario = "smuggled_stream_item";
+    using (var r4 = await secLocal.PostAsync("/v1/responses", new StringContent(toolReqStream, Encoding.UTF8, "application/json")))
+        Check(r4.StatusCode == HttpStatusCode.BadGateway, "nativeResponses must reject smuggled undeclared function_call in intermediate stream frames.");
+    secScenario = "valid_tool";
+    using (var r5 = await secLocal.PostAsync("/v1/responses", new StringContent(toolReqStream, Encoding.UTF8, "application/json")))
+    {
+        string body = await r5.Content.ReadAsStringAsync();
+        Check(r5.StatusCode == HttpStatusCode.OK && body.Contains("get_weather") && body.Contains("Beijing"), "nativeResponses must allow declared valid function_call.");
+    }
 }
 
 // 6. Hourly quota enforcement and 401 auth invalidation state.
@@ -427,6 +578,28 @@ Check(fp1.Length == 64 && fp1 == fp2 && fp1.All(c => c is >= '0' and <= '9' or >
 }
 
 Console.WriteLine($"PASS: {checks} DeepAI Code OAuth, protocol, and gateway checks (mock HTTP only; no real account or credits)");
+
+static byte[] BuildRawSmbios(byte major, byte minor, byte[] uuid16)
+{
+    // Header (8 bytes) + Type 0 stub (4 + 2 bytes) + Type 1 System Info (24 + 2 bytes) + Type 127 End (4 + 2 bytes)
+    var table = new List<byte>();
+    // Type 0 (BIOS Info) with one string + double NUL
+    table.AddRange([0, 4, 0, 0]);
+    table.AddRange(Encoding.ASCII.GetBytes("Vendor"));
+    table.AddRange([0, 0]);
+    // Type 1 (System Info): header(4) + Manufacturer/Product/Version/Serial(4) + UUID(16) = 24 bytes
+    table.AddRange([1, 24, 1, 0, 0, 0, 0, 0]);
+    table.AddRange(uuid16);
+    table.AddRange([0, 0]);
+    // Type 127 (End of Table)
+    table.AddRange([127, 4, 2, 0, 0, 0]);
+    byte[] raw = new byte[8 + table.Count];
+    raw[1] = major;
+    raw[2] = minor;
+    System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(4, 4), (uint)table.Count);
+    table.CopyTo(raw, 8);
+    return raw;
+}
 
 file sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
 {

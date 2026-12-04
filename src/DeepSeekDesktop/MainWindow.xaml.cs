@@ -145,6 +145,8 @@ public partial class MainWindow : Window
         CredentialHelpButton.Content = deepAi ? "DeepAI 登录说明" : buddy ? "Buddy 登录说明" : grok ? "Grok 登录说明" : qingyan ? "如何获取登录态" : "如何获取 device_id";
         ModelHint.Text = deepAi ? $"默认测试模型：{settings.Model}；客户端模型请使用 /v1/models 返回的 ID（仅 Responses 模型请走 /v1/responses）。" : buddy ? $"默认测试模型：{settings.Model}；客户端模型请使用当前账号目录中的 ID。" : grok ? $"默认测试模型：{settings.Model}；客户端可选择 /v1/models 中的其他预设。" : $"模型：{settings.Model}（网页端当前默认模式）";
         StartupHint.Text = deepAi ? "启动只读取模型目录，不发送对话或自动签到。额度与模型权限以官方账号及实际调用为准；工具由客户端执行。" : buddy ? "启动只刷新授权和读取模型目录，不发送对话。积分、限免和模型权限以官方账号及实际调用为准；工具由客户端执行。" : grok ? "Grok 使用 OAuth 授权及官方 CLI 通道；启动不发送对话。模型目录为预设，订阅资格、模型权限和额度以实际调用为准。" : qingyan ? "清言启动仅校验登录态，不发送对话。支持文本和工具调用兼容适配，MCP 由客户端执行；暂不支持图片。" : "DeepSeek 启动会登录启用账号，并发送后端自带的健康检查消息。";
+        if ((buddy || deepAi) && !buddyModels.ContainsKey(BuddyModelCacheKey()))
+            BuddyModelsStatus.Text = deepAi ? "登录或保存 Api-Key 后可获取 DeepAI Code 模型目录；此操作不发送对话或签到。" : "登录后可获取当前地区的模型目录；此操作不发送对话。";
         PortBox.Text = settings.Port.ToString(); QuotaBox.Text = settings.HourlyQuota.ToString(); ProxyBox.Text = settings.ProxyUrl;
         SearchEnabled.IsChecked = settings.SearchEnabled; EndpointBox.Text = settings.BaseUrl;
         QingyanThinkingBox.IsChecked = settings.QingyanThinking; QingyanReuseBox.IsChecked = settings.QingyanReuseConversation;
@@ -361,6 +363,8 @@ public partial class MainWindow : Window
             if (value.Name.Length == 0) throw new ArgumentException("请填写账号名称。");
             if (settings.Provider == Providers.DeepSeek && old != null && old.Login != value.Login && (AccountPassword.Password.Length == 0 || AccountDevice.Password.Length == 0)) throw new ArgumentException("更换登录名时，请同时填写该账号的密码和 device_id。");
             if (editing >= 0) candidate.Accounts[editing] = value; else candidate.Accounts.Add(value);
+            if (settings.Provider == Providers.DeepAi && deepAiKey.Length > 0 && old?.AccessToken != deepAiKey)
+                buddyModels.Remove(Providers.DeepAi + ":" + value.Id);
             Save(candidate); ResetAccount(); Tell("账号已加密保存。启动服务后可查看账号池状态。");
         }
         catch (Exception ex) { Error(ex); }
