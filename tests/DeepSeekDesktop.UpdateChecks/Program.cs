@@ -13,6 +13,12 @@ if (args.Length == 2 && args[0] == "--update-session")
     return;
 }
 
+string? explicitUpdater = null;
+if (args.Length == 2 && args[0] == "--updater")
+    explicitUpdater = Path.GetFullPath(args[1]);
+else if (args.Length != 0)
+    throw new ArgumentException("Unexpected UpdateChecks arguments.");
+
 int checks = 0;
 void Check(bool ok, string why) { checks++; if (!ok) throw new Exception(why); }
 void Reject(Action action, string why)
@@ -82,12 +88,20 @@ try
     Reject(() => UpdatePackage.ValidateInstall(install, Path.Combine(install, "cache")), "The update cache must stay outside the installation.");
 
     // Run the actual updater process against a fake desktop and a disposable parent process.
-    string repo = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../"));
-    string configuration = new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
-    string helperBin = Path.Combine(repo, "src/DeepSeekDesktop.Updater/bin", configuration, "net8.0-windows");
     string liveSession = Path.Combine(root, "live-session"), liveInstall = Path.Combine(root, "live-install");
     Directory.CreateDirectory(liveSession); Directory.CreateDirectory(liveInstall);
-    foreach (string file in Directory.EnumerateFiles(helperBin)) File.Copy(file, Path.Combine(liveSession, Path.GetFileName(file)));
+    if (explicitUpdater != null)
+    {
+        Check(File.Exists(explicitUpdater), "The specified published updater executable must exist.");
+        File.Copy(explicitUpdater, Path.Combine(liveSession, UpdatePackage.Updater));
+    }
+    else
+    {
+        string repo = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../"));
+        string configuration = new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
+        string helperBin = Path.Combine(repo, "src/DeepSeekDesktop.Updater/bin", configuration, "net8.0-windows");
+        foreach (string file in Directory.EnumerateFiles(helperBin)) File.Copy(file, Path.Combine(liveSession, Path.GetFileName(file)));
+    }
     string liveStage = Path.Combine(liveSession, "staged"); Directory.CreateDirectory(liveStage);
     foreach (string file in Directory.EnumerateFiles(AppContext.BaseDirectory)) File.Copy(file, Path.Combine(liveStage, Path.GetFileName(file)));
     File.Copy(Path.Combine(liveStage, "DeepSeekDesktop.UpdateChecks.exe"), Path.Combine(liveStage, UpdatePackage.Executable));

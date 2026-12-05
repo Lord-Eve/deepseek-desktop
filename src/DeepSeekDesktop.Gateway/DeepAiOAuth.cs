@@ -183,7 +183,7 @@ public sealed class DeepAiOAuth(HttpClient http, DeepAiProduct? product = null, 
             "/auth-callback",
             state,
             "Invalid sign-in callback.",
-            "DeepAI Code 登录回调已收到，请返回 DeepSeek Desktop。此页面可关闭。",
+            "DeepAI Code 登录回调已收到，请返回 EveProxy。此页面可关闭。",
             input.Reject,
             input.SubmitCode,
             async boundPort =>

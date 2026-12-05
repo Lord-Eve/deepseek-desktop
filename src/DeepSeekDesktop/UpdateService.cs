@@ -68,8 +68,8 @@ internal static class UpdateService
         catch (OperationCanceledException) when (stalled && !cancellation.IsCancellationRequested)
         {
             throw new TimeoutException($"下载已有 {StallLimit.TotalSeconds:0} 秒没有收到数据，已停止。" + (proxyUrl.Length == 0
-                ? "使用 Clash 等透明代理时，可在“连接设置”填写其 HTTP 代理端口（例如 http://127.0.0.1:7897）后重试。"
-                : "请检查“连接设置”中的代理是否可用后重试。"));
+                ? "使用 Clash 等透明代理时，可在“设置与更新”填写其 HTTP 代理端口（例如 http://127.0.0.1:7897）后重试。"
+                : "请检查“设置与更新”中的代理是否可用后重试。"));
         }
     }
 

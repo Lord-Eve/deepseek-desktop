@@ -47,6 +47,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private CancellationTokenSource? deepAiOperationCancellation;
     private DeepAiLoginInput? deepAiLoginInput;
     private readonly Dictionary<string, string[]> buddyModels = new();
+    private readonly Dictionary<Button, (object OriginalContent, int Sequence)> pendingCopyRestores = new();
     private bool copying;
 
     public MainWindow()
@@ -64,7 +65,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             var account = candidate.Accounts.Single(a => a.Enabled && a.Provider == Providers.Qingyan && a.RefreshToken == old);
             account.RefreshToken = next;
             PrivateStorage.Save(candidate);
-            settings = candidate;
+            ApplyRotatedSettings(candidate);
         });
         engine.GrokTokensChanged += (id, tokens) => Dispatcher.Invoke(() =>
         {
@@ -74,7 +75,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             account.RefreshToken = tokens.RefreshToken;
             account.TokenExpiresAt = tokens.ExpiresAt;
             PrivateStorage.Save(candidate);
-            settings = candidate;
+            ApplyRotatedSettings(candidate);
         });
         engine.BuddyTokensChanged += (id, tokens) => Dispatcher.Invoke(() => SaveBuddyTokens(settings.Provider, id, tokens));
         Loaded += (_, _) => Initialize();
@@ -208,10 +209,13 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         bool grok = settings.Provider == Providers.Grok;
         bool buddy = Providers.IsBuddy(settings.Provider);
         bool deepAi = settings.Provider == Providers.DeepAi;
+        bool hasModelSelector = grok || buddy || deepAi;
 
-        StaticModelPanel.Visibility = !grok && !buddy && !deepAi ? Visibility.Visible : Visibility.Collapsed;
         GrokModelPanel.Visibility = GrokCredentials.Visibility = grok ? Visibility.Visible : Visibility.Collapsed;
         BuddyModelPanel.Visibility = buddy || deepAi ? Visibility.Visible : Visibility.Collapsed;
+        ModelHintRow.Style = (Style)FindResource(hasModelSelector ? "EpRow" : "EpFirstRow");
+        ModelHint.FontSize = hasModelSelector ? 11.5 : 12.5;
+        ModelHint.Foreground = ResourceBrush(hasModelSelector ? "EpSecondary" : "EpText");
         QingyanOptionsPanel.Visibility = QingyanCredentials.Visibility = qingyan ? Visibility.Visible : Visibility.Collapsed;
         BuddyCredentials.Visibility = buddy ? Visibility.Visible : Visibility.Collapsed;
         DeepAiCredentials.Visibility = deepAi ? Visibility.Visible : Visibility.Collapsed;
@@ -233,6 +237,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
         PortBox.Text = settings.Port.ToString();
         QuotaBox.Text = settings.HourlyQuota.ToString();
+        AccountDisplay.CurrentHourlyQuota = settings.HourlyQuota;
+        if (AccountList.Items.Count > 0) RefreshAccountBadges();
         ProxyBox.Text = settings.ProxyUrl;
         SearchEnabled.IsChecked = settings.SearchEnabled;
         EndpointBox.Text = settings.BaseUrl;
@@ -432,20 +438,31 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         {
             bool ok = await ClipboardWriter.CopyAsync(value);
             Tell(ok ? notice : "剪贴板正被其他程序占用，未能完成复制。请稍后重试，或暂时关闭剪贴板管理工具。");
-            if (ok && button?.Content is string label)
-            {
-                button.Content = "✓ 已复制";
-                _ = RestoreButtonLabelAsync(button, label);
-            }
+            if (ok && button != null)
+                ShowCopyButtonFeedback(button);
         }
         catch (Exception) { Tell("复制未完成，请稍后重试。"); }
         finally { copying = false; }
     }
 
-    private static async Task RestoreButtonLabelAsync(Button button, string original)
+    internal void ShowCopyButtonFeedback(Button button, int delayMs = 1200)
     {
-        await Task.Delay(1200);
-        button.Content = original;
+        bool hadPending = pendingCopyRestores.TryGetValue(button, out var existing);
+        object original = hadPending ? existing.OriginalContent : button.Content;
+        int seq = existing.Sequence + 1;
+        pendingCopyRestores[button] = (original, seq);
+        button.Content = "✓ 已复制";
+        _ = RestoreButtonLabelAsync(button, original, seq, delayMs);
+    }
+
+    private async Task RestoreButtonLabelAsync(Button button, object original, int seq, int delayMs)
+    {
+        await Task.Delay(delayMs);
+        if (pendingCopyRestores.TryGetValue(button, out var current) && current.Sequence == seq)
+        {
+            pendingCopyRestores.Remove(button);
+            button.Content = original;
+        }
     }
 
     private async void CopyUrl_Click(object sender, RoutedEventArgs e) => await CopyAsync(settings.BaseUrl, "API 地址已复制。", CopyUrlButton);
@@ -454,7 +471,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private async void CopyCli_Click(object sender, RoutedEventArgs e) => await CopyAsync("DeepSeekDesktop.exe --start-service --tray", "静默启动参数已复制。", CopyCliButton);
     private async void CopyLogs_Click(object sender, RoutedEventArgs e) => await CopyAsync(LogsBox.Text, "日志已复制；对外分享前请检查是否含个人信息。", CopyLogsButton);
 
-    private void LogFilter_TextChanged(object sender, TextChangedEventArgs e) => RenderLogHistory();
+    private void LogFilter_TextChanged(object sender, TextChangedEventArgs e) => RenderLogHistory(scrollToEnd: true);
 
     private void ClearLogs_Click(object sender, RoutedEventArgs e)
     {
@@ -464,14 +481,45 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         Tell("日志显示已清空。");
     }
 
-    internal void RenderLogHistory()
+    private bool ShouldAutoScrollLogs()
+    {
+        if (LogsBox.SelectionLength > 0) return false;
+        if (LogsBox.ViewportHeight <= 0 || LogsBox.ExtentHeight <= LogsBox.ViewportHeight) return true;
+        return LogsBox.VerticalOffset + LogsBox.ViewportHeight >= LogsBox.ExtentHeight - 4.0;
+    }
+
+    internal void AppendOrRenderLogs(IReadOnlyList<string> newLines, bool trimmed)
+    {
+        bool autoScroll = ShouldAutoScrollLogs();
+        if (trimmed)
+        {
+            RenderLogHistory(autoScroll);
+            return;
+        }
+        string keyword = LogFilterBox.Text.Trim();
+        var matching = keyword.Length == 0
+            ? newLines
+            : newLines.Where(l => l.Contains(keyword, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (matching.Count == 0) return;
+
+        int selStart = LogsBox.SelectionStart, selLen = LogsBox.SelectionLength;
+        string prefix = LogsBox.Text.Length > 0 && !LogsBox.Text.EndsWith('\n') ? "\n" : "";
+        LogsBox.AppendText(prefix + string.Join('\n', matching) + "\n");
+        if (selLen > 0 && (LogsBox.SelectionStart != selStart || LogsBox.SelectionLength != selLen))
+            LogsBox.Select(selStart, selLen);
+        if (autoScroll)
+            LogsBox.ScrollToEnd();
+    }
+
+    internal void RenderLogHistory(bool scrollToEnd = true)
     {
         string keyword = LogFilterBox.Text.Trim();
         var filtered = keyword.Length == 0
             ? logHistory
             : logHistory.Where(l => l.Contains(keyword, StringComparison.OrdinalIgnoreCase));
         LogsBox.Text = string.Join('\n', filtered) + (logHistory.Count > 0 ? "\n" : "");
-        LogsBox.ScrollToEnd();
+        if (scrollToEnd)
+            LogsBox.ScrollToEnd();
     }
 
     private void OpenData_Click(object sender, RoutedEventArgs e) { try { Process.Start(new ProcessStartInfo(PrivateStorage.Root) { UseShellExecute = true }); } catch (Exception ex) { Error(ex); } }

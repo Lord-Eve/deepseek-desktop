@@ -14,6 +14,41 @@ namespace DeepSeekDesktop;
 
 public partial class MainWindow
 {
+    private bool suppressAccountSelection;
+
+    private int FindAccountIndex(Account target) => settings.Accounts.FindIndex(a => a.Id == target.Id);
+
+    internal void RefreshAccountBadges()
+    {
+        string? selectedId = (AccountList.SelectedItem as Account)?.Id;
+        int prevEditing = editing;
+        suppressAccountSelection = true;
+        try
+        {
+            AccountList.Items.Refresh();
+            if (selectedId != null)
+                AccountList.SelectedItem = AccountList.Items.OfType<Account>().FirstOrDefault(a => a.Id == selectedId);
+            editing = prevEditing;
+        }
+        finally { suppressAccountSelection = false; }
+    }
+
+    internal void ApplyRotatedSettings(Settings candidate)
+    {
+        string? editedId = editing >= 0 && editing < settings.Accounts.Count ? settings.Accounts[editing].Id : null;
+        string? selectedId = (AccountList.SelectedItem as Account)?.Id;
+        settings = candidate;
+        suppressAccountSelection = true;
+        try
+        {
+            LoadAccounts();
+            if (selectedId != null)
+                AccountList.SelectedItem = AccountList.Items.OfType<Account>().FirstOrDefault(a => a.Id == selectedId);
+            editing = editedId != null ? settings.Accounts.FindIndex(a => a.Id == editedId) : -1;
+        }
+        finally { suppressAccountSelection = false; }
+    }
+
     private void UpdateEmptyAccountsVisibility()
     {
         bool hasAccounts = AccountList.Items.Count > 0;
@@ -55,7 +90,9 @@ public partial class MainWindow
 
     private void PopulateEditorForAccount(Account a)
     {
-        editing = settings.Accounts.IndexOf(a);
+        int idx = FindAccountIndex(a);
+        editing = idx;
+        if (idx >= 0) a = settings.Accounts[idx];
         AccountEditorTitle.Text = "编辑账号";
         DeleteAccountButton.Visibility = Visibility.Visible;
         AccountName.Text = a.Name;
@@ -77,7 +114,7 @@ public partial class MainWindow
 
     private void AccountList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (AccountList.SelectedItem is not Account a) return;
+        if (suppressAccountSelection || AccountList.SelectedItem is not Account a) return;
         PopulateEditorForAccount(a);
     }
 
@@ -100,25 +137,33 @@ public partial class MainWindow
     {
         if (sender is FrameworkElement { Tag: Account a })
         {
-            AccountList.SelectedItem = a;
-            PopulateEditorForAccount(a);
+            int idx = FindAccountIndex(a);
+            if (idx < 0) return;
+            var current = settings.Accounts[idx];
+            suppressAccountSelection = true;
+            try { AccountList.SelectedItem = AccountList.Items.OfType<Account>().FirstOrDefault(x => x.Id == current.Id); }
+            finally { suppressAccountSelection = false; }
+            PopulateEditorForAccount(current);
         }
     }
 
     private void RowToggleAccount_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not CheckBox { Tag: Account target } box) return;
+        int idx = FindAccountIndex(target);
         if (!CanMutateConfig)
         {
-            box.IsChecked = target.Enabled;
+            box.IsChecked = idx >= 0 ? settings.Accounts[idx].Enabled : target.Enabled;
             Tell("请先停止服务或完成当前登录、更新操作，再启用或停用账号。");
             return;
         }
         try
         {
-            var candidate = Clone();
-            int idx = settings.Accounts.IndexOf(target);
             if (idx < 0) return;
+            string? editedId = AccountEditorCard.Visibility == Visibility.Visible && editing >= 0 && editing < settings.Accounts.Count
+                ? settings.Accounts[editing].Id
+                : null;
+            var candidate = Clone();
             bool next = !candidate.Accounts[idx].Enabled;
             if (next && settings.Provider is not (Providers.DeepSeek or Providers.Qingyan))
             {
@@ -126,8 +171,20 @@ public partial class MainWindow
                     other.Enabled = false;
             }
             candidate.Accounts[idx].Enabled = next;
+            string displayName = candidate.Accounts[idx].Name;
             Save(candidate);
-            Tell(next ? $"已启用账号「{target.Name}」。" : $"已停用账号「{target.Name}」。");
+            if (editedId != null)
+            {
+                editing = settings.Accounts.FindIndex(a => a.Id == editedId);
+                if (editing >= 0)
+                {
+                    AccountEnabled.IsChecked = settings.Accounts[editing].Enabled;
+                    suppressAccountSelection = true;
+                    try { AccountList.SelectedItem = AccountList.Items.OfType<Account>().FirstOrDefault(a => a.Id == editedId); }
+                    finally { suppressAccountSelection = false; }
+                }
+            }
+            Tell(next ? $"已启用账号「{displayName}」。" : $"已停用账号「{displayName}」。");
         }
         catch (Exception ex) { LoadAccounts(); Error(ex); }
     }
@@ -135,17 +192,31 @@ public partial class MainWindow
     private void RowDeleteAccount_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: Account target }) return;
-        int idx = settings.Accounts.IndexOf(target);
+        int idx = FindAccountIndex(target);
         if (idx < 0) return;
-        if (MessageBox.Show(this, $"从本机删除账号「{target.Name}」的加密保存信息？", "删除账号", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        string displayName = settings.Accounts[idx].Name;
+        if (MessageBox.Show(this, $"从本机删除账号「{displayName}」的加密保存信息？", "删除账号", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
         try
         {
+            string? editedId = AccountEditorCard.Visibility == Visibility.Visible && editing >= 0 && editing < settings.Accounts.Count
+                ? settings.Accounts[editing].Id
+                : null;
             var candidate = Clone();
             candidate.Accounts.RemoveAt(idx);
             Save(candidate);
-            ResetAccount();
-            AccountEditorCard.Visibility = Visibility.Collapsed;
-            UpdateEmptyAccountsVisibility();
+            if (editedId != null && editedId != target.Id)
+            {
+                editing = settings.Accounts.FindIndex(a => a.Id == editedId);
+                suppressAccountSelection = true;
+                try { AccountList.SelectedItem = AccountList.Items.OfType<Account>().FirstOrDefault(a => a.Id == editedId); }
+                finally { suppressAccountSelection = false; }
+            }
+            else
+            {
+                ResetAccount();
+                AccountEditorCard.Visibility = Visibility.Collapsed;
+                UpdateEmptyAccountsVisibility();
+            }
             Tell("账号已从本机删除。");
         }
         catch (Exception ex) { Error(ex); }
@@ -154,10 +225,15 @@ public partial class MainWindow
     private void RowQueryQuota_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: Account target }) return;
-        AccountList.SelectedItem = target;
-        editing = settings.Accounts.IndexOf(target);
-        if (target.Provider == Providers.DeepAi) QueryDeepAiBalance_Click(sender, e);
-        else if (Providers.IsBuddy(target.Provider)) QueryBuddyBalance_Click(sender, e);
+        int idx = FindAccountIndex(target);
+        if (idx < 0) return;
+        var current = settings.Accounts[idx];
+        suppressAccountSelection = true;
+        try { AccountList.SelectedItem = AccountList.Items.OfType<Account>().FirstOrDefault(a => a.Id == current.Id); }
+        finally { suppressAccountSelection = false; }
+        editing = idx;
+        if (current.Provider == Providers.DeepAi) QueryDeepAiBalance_Click(sender, e);
+        else if (Providers.IsBuddy(current.Provider)) QueryBuddyBalance_Click(sender, e);
     }
 
     private void SaveAccount_Click(object sender, RoutedEventArgs e)
@@ -263,7 +339,7 @@ public partial class MainWindow
         var account = candidate.Accounts.Single(a => a.Provider == provider && a.Id == id);
         tokens.Apply(account);
         PrivateStorage.Save(candidate);
-        settings = candidate;
+        ApplyRotatedSettings(candidate);
     }
 
     private Account BuddyQueryAccount(bool selected)
@@ -350,6 +426,7 @@ public partial class MainWindow
             cancellation.Token.ThrowIfCancellationRequested(); if (quitting) return;
             string summary = $"{balance.Credits:0.####} 积分 · {balance.ActivePackages} 资源包";
             AccountDisplay.SessionQuotas[account.Id] = summary;
+            RefreshAccountBadges();
             BuddyBalanceStatus.Text = $"账号「{account.Name}」：{balance.Credits:0.####} 积分；{balance.ActivePackages} 个有效资源包；查询于 {balance.CheckedAt.ToLocalTime():MM-dd HH:mm}。";
             Tell($"积分余额已读取（{summary}），未领取奖励或发送对话。");
         }
@@ -457,6 +534,7 @@ public partial class MainWindow
                 refreshNote = DateTimeOffset.TryParse(balance.RefreshAt, out var refresh) ? $"；刷新时间 {refresh.ToLocalTime():MM-dd HH:mm}" : $"；刷新时间 {balance.RefreshAt}";
             string summary = $"{balance.Balance:0.####} Theos";
             AccountDisplay.SessionQuotas[account.Id] = summary;
+            RefreshAccountBadges();
             DeepAiBalanceStatus.Text = $"账号「{account.Name}」：余额 {balance.Balance:0.####} Theos（本次发放 {balance.Granted:0.####}）{refreshNote}；查询于 {balance.CheckedAt.ToLocalTime():MM-dd HH:mm}。";
             Tell($"DeepAI Code 额度已读取（{summary}），未发送模型对话。");
         }

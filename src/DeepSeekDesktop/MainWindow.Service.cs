@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -87,16 +88,21 @@ public partial class MainWindow
 
     private async Task RefreshAsync()
     {
-        bool appended = false;
+        List<string>? batch = null;
         while (logs.TryDequeue(out var line))
         {
-            logHistory.Add($"[{DateTime.Now:HH:mm:ss}] {line}");
-            appended = true;
+            string formatted = $"[{DateTime.Now:HH:mm:ss}] {line}";
+            logHistory.Add(formatted);
+            (batch ??= new()).Add(formatted);
         }
+        bool trimmed = false;
         if (logHistory.Count > 1500)
+        {
             logHistory.RemoveRange(0, logHistory.Count - 1200);
-        if (appended)
-            RenderLogHistory();
+            trimmed = true;
+        }
+        if (batch != null)
+            AppendOrRenderLogs(batch, trimmed);
 
         if (!busy && !stopInProgress && engine.IsReady && !engine.IsRunning)
         {

@@ -153,6 +153,13 @@ Check(fp1.Length == 64 && fp1 == fp2 && fp1.All(c => c is >= '0' and <= '9' or >
         await RejectAsync(() => client.FetchBalanceAsync(CancellationToken.None), expected, $"Upstream {upstream} {body} must map to {expected}.");
     }
     await CheckStatus(HttpStatusCode.UpgradeRequired, """{"error":{"code":"lane_version_unsupported"}}""", 426);
+    {
+        using var http = new HttpClient(new StubHandler((_, _) => Task.FromResult(JsonResponse(HttpStatusCode.UpgradeRequired, """{"error":{"code":"lane_version_unsupported"}}"""))));
+        string laneError = "";
+        try { await new DeepAiClient(http, account, product, fp1).FetchBalanceAsync(CancellationToken.None); }
+        catch (UpstreamException ex) { laneError = ex.Message; }
+        Check(laneError.Contains("EveProxy", StringComparison.Ordinal) && !laneError.Contains("DeepSeek Desktop", StringComparison.Ordinal), "426 lane upgrade error must reference EveProxy rather than the legacy brand.");
+    }
     await CheckStatus(HttpStatusCode.Unauthorized, """{"error":{"code":"auth_required"}}""", 401);
     await CheckStatus(HttpStatusCode.Unauthorized, """{"error":{"code":"not_available","message":"DeepAI is not available with a VPN."}}""", 403);
     await CheckStatus(HttpStatusCode.Forbidden, """{"error":{"code":"social_login_required"}}""", 403);

@@ -300,7 +300,7 @@ internal static class DeepAiHttp
     {
         string normalized = (code ?? "").Trim().ToLowerInvariant();
         if (status == 426 || normalized == "lane_version_unsupported")
-            return new(426, "DeepAI Code 上游已升级协议车道版本（426），请更新 DeepSeek Desktop 后重试。");
+            return new(426, "DeepAI Code 上游已升级协议车道版本（426），请更新 EveProxy 后重试。");
         if (normalized == "not_available")
             // Exit-IP / VPN block is network-level, not a revoked API key; map to 403 so the
             // local gateway does not permanently mark the saved credential invalid.

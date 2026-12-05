@@ -407,16 +407,12 @@
                     <TextBlock Text="模型与通道参数" Style="{StaticResource EpSectionHeader}" />
                     <Border Style="{StaticResource EpGroup}" Margin="0,0,0,18">
                       <StackPanel>
-                        <Border x:Name="StaticModelPanel" Style="{StaticResource EpFirstRow}">
-                          <TextBlock x:Name="ModelHint" Text="模型：deepseek-default（网页端当前默认模式）" FontSize="12.5" Foreground="{DynamicResource EpText}" TextWrapping="Wrap" />
-                        </Border>
-
                         <Border x:Name="GrokModelPanel" Style="{StaticResource EpFirstRow}" Visibility="Collapsed">
                           <DockPanel>
                             <ComboBox x:Name="GrokModelBox" DockPanel.Dock="Right" Width="210" SelectionChanged="GrokModel_SelectionChanged" />
                             <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
                               <TextBlock Text="Grok 默认测试模型" FontWeight="Medium" FontSize="12.5" />
-                              <TextBlock Text="预设目录仅供参考，实际可用性取决于账号订阅资格" FontSize="11.5" Foreground="{DynamicResource EpSecondary}" Margin="0,2,0,0" TextWrapping="Wrap" />
+                              <TextBlock Text="程序内“发送测试消息”默认使用的模型；客户端请求可自行指定" FontSize="11.5" Foreground="{DynamicResource EpSecondary}" Margin="0,2,0,0" TextWrapping="Wrap" />
                             </StackPanel>
                           </DockPanel>
                         </Border>
@@ -433,6 +429,10 @@
                             </DockPanel>
                             <TextBlock x:Name="BuddyModelsStatus" Text="登录后可获取当前地区的模型目录；此操作不发送对话。" FontSize="11.5" Foreground="{DynamicResource EpSecondary}" TextWrapping="Wrap" Margin="0,8,0,0" />
                           </StackPanel>
+                        </Border>
+
+                        <Border x:Name="ModelHintRow" Style="{StaticResource EpFirstRow}">
+                          <TextBlock x:Name="ModelHint" Text="模型：deepseek-default（网页端当前默认模式）" FontSize="12.5" Foreground="{DynamicResource EpText}" TextWrapping="Wrap" />
                         </Border>
 
                         <StackPanel x:Name="QingyanOptionsPanel" Visibility="Collapsed">

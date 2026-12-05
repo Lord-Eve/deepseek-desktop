@@ -120,7 +120,7 @@ internal static class BuddyIdentityChecks
         return checks;
     }
 
-    private static bool SafeCompatibilityError(UpstreamException error) => error.Message.Contains("12403", StringComparison.Ordinal) && error.Message.Contains("客户端", StringComparison.Ordinal) && !error.Message.Contains("fixture-private-upstream-detail", StringComparison.Ordinal);
+    private static bool SafeCompatibilityError(UpstreamException error) => error.Message.Contains("12403", StringComparison.Ordinal) && error.Message.Contains("客户端", StringComparison.Ordinal) && error.Message.Contains("EveProxy", StringComparison.Ordinal) && !error.Message.Contains("DeepSeek Desktop", StringComparison.Ordinal) && !error.Message.Contains("fixture-private-upstream-detail", StringComparison.Ordinal);
     private static string Header(HttpRequestMessage request, string name) => request.Headers.TryGetValues(name, out var values) ? string.Join(" ", values) : "";
     private static Account Fixture(string provider) => new()
     {

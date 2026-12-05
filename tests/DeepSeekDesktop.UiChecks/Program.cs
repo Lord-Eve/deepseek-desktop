@@ -250,6 +250,70 @@ internal static class Program
             typeof(MainWindow).GetField("deepAiOperationCancellation", flags)!.SetValue(window, null);
             typeof(MainWindow).GetMethod("UpdateState", flags)!.Invoke(window, null);
         }
+        Check(((FrameworkElement)window.FindName("ModelHintRow")).Visibility == Visibility.Visible && ((TextBlock)window.FindName("ModelHint")).Text.Contains("/v1/responses"), "DeepAI Code must display its ModelHint guidance for /v1/models IDs and Responses-only routing.");
+        pages.SelectedIndex = 0;
+        root.Measure(new Size(1080, 740)); root.Arrange(new Rect(0, 0, 1080, 740)); root.UpdateLayout();
+        Check(Descendants(accounts).OfType<TextBlock>().Any(t => t.Text == "Theos 按需查询"), "DeepAI rows must initially show on-demand Theos badge.");
+        AccountDisplay.SessionQuotas[deepAiAccount.Id] = "128.5 Theos";
+        typeof(MainWindow).GetMethod("RefreshAccountBadges", flags)!.Invoke(window, null);
+        root.Measure(new Size(1080, 740)); root.Arrange(new Rect(0, 0, 1080, 740)); root.UpdateLayout();
+        Check(Descendants(accounts).OfType<TextBlock>().Any(t => t.Text == "128.5 Theos"), "Refreshing account badges after a balance query must immediately update the row badge.");
+        AccountDisplay.SessionQuotas.Clear();
+        {
+            var quotaSettings = new Settings { Provider = Providers.Qingyan, HourlyQuota = 50, Accounts = [new Account { Provider = Providers.Qingyan, Name = "清言配额测试", RefreshToken = "fixture-qingyan-quota-token-0000" }] };
+            typeof(MainWindow).GetField("settings", flags)!.SetValue(window, quotaSettings);
+            foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
+            root.Measure(new Size(1080, 740)); root.Arrange(new Rect(0, 0, 1080, 740)); root.UpdateLayout();
+            Check(Descendants(accounts).OfType<TextBlock>().Any(t => t.Text == "上限 50 次/时"), "Account quota badges must reflect the configured HourlyQuota rather than a hardcoded 10.");
+        }
+        using (var isolatedRotationScope = new TempDataScope())
+        {
+            var staleA = new Account { Provider = Providers.Grok, Name = "Grok A", AccessToken = "fixture-grok-access-a", RefreshToken = "fixture-grok-refresh-a", Enabled = true };
+            var staleB = new Account { Provider = Providers.Grok, Name = "Grok B", AccessToken = "fixture-grok-access-b", RefreshToken = "fixture-grok-refresh-b", Enabled = false };
+            var rotSettings = new Settings { Provider = Providers.Grok, Accounts = [staleA, staleB] };
+            typeof(MainWindow).GetField("settings", flags)!.SetValue(window, rotSettings);
+            foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
+            // Simulate token rotation replacing settings with a deep clone.
+            var rotatedClone = rotSettings.Clone();
+            rotatedClone.Accounts[0].RefreshToken = "fixture-grok-refresh-a-rotated";
+            typeof(MainWindow).GetMethod("ApplyRotatedSettings", flags)!.Invoke(window, new object[] { rotatedClone });
+            // Even a row action carrying the pre-rotation Account reference must resolve by Id rather than fail IndexOf.
+            typeof(MainWindow).GetMethod("RowEditAccount_Click", flags)!.Invoke(window, new object[] { new Button { Tag = staleA }, new RoutedEventArgs() });
+            Check((int)typeof(MainWindow).GetField("editing", flags)!.GetValue(window)! == 0 && ((CheckBox)window.FindName("AccountEnabled")).IsChecked == true, "Row edit after token rotation must resolve the account by Id.");
+            ((TextBox)window.FindName("AccountName")).Text = "Grok A Renamed";
+            // Toggling sibling account B on a single-account provider disables A and must sync the open editor's Enabled state without wiping unsaved edits.
+            typeof(MainWindow).GetMethod("RowToggleAccount_Click", flags)!.Invoke(window, new object[] { new CheckBox { Tag = staleB }, new RoutedEventArgs() });
+            Check(((CheckBox)window.FindName("AccountEnabled")).IsChecked == false && ((TextBox)window.FindName("AccountName")).Text == "Grok A Renamed", "Row toggling must sync an open editor's Enabled checkbox while keeping unsaved text.");
+            typeof(MainWindow).GetMethod("SaveAccount_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+            var savedAccounts = ((Settings)typeof(MainWindow).GetField("settings", flags)!.GetValue(window)!).Accounts;
+            Check(savedAccounts.Count == 2 && savedAccounts[0].Name == "Grok A Renamed" && !savedAccounts[0].Enabled && savedAccounts[1].Enabled, "Saving an open editor after a row toggle must not duplicate the account or undo the toggle.");
+        }
+        {
+            pages.SelectedIndex = 2;
+            ((TextBox)window.FindName("LogFilterBox")).Text = "";
+            logs.Text = "[12:00:00] first line\n[12:00:01] second line\n";
+            root.Measure(new Size(1080, 740)); root.Arrange(new Rect(0, 0, 1080, 740)); root.UpdateLayout();
+            logs.Select(11, 10);
+            typeof(MainWindow).GetMethod("AppendOrRenderLogs", flags)!.Invoke(window, new object[] { new[] { "[12:00:02] third line" }, false });
+            Check(logs.Text.EndsWith("[12:00:02] third line\n", StringComparison.Ordinal) && logs.SelectionStart == 11 && logs.SelectionLength == 10 && logs.SelectedText == "first line", "Incremental log appending must preserve an active user text selection.");
+            var prevSync = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext());
+            try
+            {
+                var copyKeyBtn = (Button)window.FindName("CopyKeyButton");
+                typeof(MainWindow).GetMethod("ShowCopyButtonFeedback", flags)!.Invoke(window, new object[] { copyKeyBtn, 25 });
+                typeof(MainWindow).GetMethod("ShowCopyButtonFeedback", flags)!.Invoke(window, new object[] { copyKeyBtn, 25 });
+                var flush = new System.Windows.Threading.DispatcherFrame();
+                var waitTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
+                waitTimer.Tick += (_, _) => { waitTimer.Stop(); flush.Continue = false; };
+                waitTimer.Start();
+                System.Windows.Threading.Dispatcher.PushFrame(flush);
+                Check((string)copyKeyBtn.Content == "复制 Key", "Double-clicking a copy button during feedback must still restore its original label.");
+            }
+            finally { SynchronizationContext.SetSynchronizationContext(prevSync); }
+        }
+        typeof(MainWindow).GetField("settings", flags)!.SetValue(window, fixture);
+        foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
         int closeAttempts = 0;
         typeof(MainWindow).GetField("availableRelease", flags)!.SetValue(window, new DesktopRelease(new Version(0, 4, 1), UpdateFeed.ReleasesUrl));
         typeof(MainWindow).GetMethod("UpdateState", flags)!.Invoke(window, null);

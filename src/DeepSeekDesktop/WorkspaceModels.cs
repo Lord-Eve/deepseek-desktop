@@ -16,6 +16,7 @@ public sealed record ProviderChannelItem(string Provider, string Name, int Enabl
 public static class AccountDisplay
 {
     public static Dictionary<string, string> SessionQuotas { get; } = new(StringComparer.Ordinal);
+    public static int CurrentHourlyQuota { get; set; } = 10;
 
     public static string SafeMetadata(Account account) => account.Provider switch
     {
@@ -80,6 +81,6 @@ public sealed class AccountQuotaActionLabelConverter : IValueConverter
 public sealed class AccountQuotaBadgeConverter : IValueConverter
 {
     public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture) =>
-        value is Account a ? AccountDisplay.QuotaLabel(a, 10) : "";
+        value is Account a ? AccountDisplay.QuotaLabel(a, AccountDisplay.CurrentHourlyQuota) : "";
     public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) => throw new NotSupportedException();
 }

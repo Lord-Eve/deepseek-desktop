@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="src/DeepSeekDesktop/Assets/eveproxy.png" width="72" height="72" alt="EveProxy Icon" />
+  <img src="docs/assets/icon.png" width="72" height="72" alt="EveProxy Icon" />
   <h1>EveProxy</h1>
   <p>面向 Windows 11 x64 的本地多通道 AI 接口网关，在 <code>127.0.0.1</code> 提供统一的 OpenAI 兼容 API</p>
   <p>
@@ -93,12 +93,14 @@ Invoke-RestMethod 'http://127.0.0.1:22217/v1/chat/completions' `
 
 | 参数 | 行为说明 |
 | --- | --- |
-| `--start-service` | 本次启动立即拉起服务，不改写原保存的意愿状态；若实例已在运行，则通过本机管道通知现有实例启动服务并直接退出。 |
+| `--start-service` | 本次启动立即拉起服务，不改写原保存的意愿状态；若实例已在运行，则通过本机命名事件信号通知运行中的实例启动服务（已在运行则不做任何事），不弹窗、不显示窗口，新进程立即退出。 |
 | `--tray` | 启动时不弹出主窗口，仅驻留系统托盘；若实例已在运行则静默退出。 |
 
 ```powershell
 DeepSeekDesktop.exe --start-service --tray
 ```
+
+开机瞬间系统网络可能尚未就绪，脚本可等待网络连通后再启动，或在首次失败后再次执行 `--start-service` 让运行中的实例重试一次。新进程的退出码不代表本地服务状态，脚本判断就绪请以 `http://127.0.0.1:22217/v1/models`（或所改端口）是否正常响应为准。
 
 软件内更新位于`设置与更新` → `版本更新与本机数据`（0.4.0 及以上版本可用）。程序通过本机已登录且具备仓库访问权限的 GitHub CLI（`gh`）检查新版、下载发布包与 `.sha256` 校验文件，校验通过后退出主进程，由独立的 `DeepSeekDesktop.Updater.exe` 替换文件并重新启动，失败时自动尝试回滚备份。若在 Clash TUN 等透明代理下遇到下载停在 0%，可在`设置与更新`填入本地 HTTP 代理端口（例如 `http://127.0.0.1:7897`）后重试。底层可执行文件名与数据目录保持向后兼容，旧版直接点击软件内更新即可保留全部加密账号。
 
@@ -143,4 +145,4 @@ python tests/engine_contract.py --engine engine/ds-free-api.exe --config fixture
 
 ## 许可证与致谢
 
-本项目按 [GPL-3.0](LICENSE) 开源发布。界面组件（WPF-UI，MIT）、各通道参考的开源协议实现以及固定版 `ds-free-api` 引擎的版权声明、锁文件与完整对应源码见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 与 [vendor/engine-lock.json](vendor/engine-lock.json)。
+本项目按 [GPL-3.0](LICENSE) 开源发布。界面组件（WPF-UI，MIT）、各通道参考的开源协议实现以及固定版 `ds-free-api` 引擎的版权声明、锁文件与完整对应源码见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 与 `vendor/engine-lock.json`（安装包根目录为 `engine-lock.json`）。
