@@ -74,19 +74,20 @@ internal static class Program
         // Inject contention without reading or replacing the user's clipboard.
         int attempts = 0;
         string? copied = null;
-        var recovered = ClipboardWriter.CopyAsync("fixture-only", value =>
+        var fixtureOwner = new IntPtr(1);
+        var recovered = ClipboardWriter.CopyAsync("fixture-only", fixtureOwner, (value, owner) =>
         {
-            if (++attempts < 3) throw new System.Runtime.InteropServices.ExternalException("busy", unchecked((int)0x800401D0));
+            if (++attempts < 3) return false;
             copied = value;
+            return owner == fixtureOwner;
         }).GetAwaiter().GetResult();
         Check(recovered && attempts == 3 && copied == "fixture-only", "Temporary clipboard contention must recover.");
         attempts = 0;
-        var exhausted = ClipboardWriter.CopyAsync("fixture-only", _ =>
-        {
-            attempts++;
-            throw new System.Runtime.InteropServices.ExternalException("busy", unchecked((int)0x800401D0));
-        }).GetAwaiter().GetResult();
-        Check(!exhausted && attempts == 10, "Permanent contention must stop retrying without claiming success.");
+        var contention = Stopwatch.StartNew();
+        var exhausted = ClipboardWriter.CopyAsync("fixture-only", fixtureOwner, (_, _) => { attempts++; return false; }).GetAwaiter().GetResult();
+        Check(!exhausted && attempts == 20 && contention.Elapsed < TimeSpan.FromSeconds(5), "Permanent contention must stop retrying within a bounded wait without claiming success.");
+        var tryWrite = typeof(ClipboardWriter).GetMethod("TryWrite", BindingFlags.Static | BindingFlags.NonPublic)!;
+        Check(!(bool)tryWrite.Invoke(null, new object[] { "fixture-only", IntPtr.Zero })!, "Without an owner window the clipboard must be left untouched.");
         if (args.Length is 1 or 2)
         {
             var demo = new Settings
@@ -168,6 +169,36 @@ internal static class Program
         Check(keyText.Text == fixture.ApiKey, "Key eye button must reveal the full local API key on demand.");
         typeof(MainWindow).GetMethod("ToggleKeyMask_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
         Check(keyText.Text.StartsWith("sk-local-••••", StringComparison.Ordinal), "Key eye button must re-mask the local API key on second click.");
+        {
+            // Narrow windows must wrap the endpoint/key segment rather than push the copy and start buttons off-screen.
+            var commandBar = (CommandBarPanel)window.FindName("CommandBar");
+            var barButtons = new[] { "CopyUrlButton", "ToggleKeyMaskButton", "CopyKeyButton", "StartButton" }.Select(n => (FrameworkElement)window.FindName(n)).ToArray();
+            var fullKey = new TextBlock { Text = fixture.ApiKey, FontFamily = keyText.FontFamily, FontSize = keyText.FontSize };
+            fullKey.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            double RightEdge(FrameworkElement element) => element.TransformToAncestor(root).TransformBounds(new Rect(element.RenderSize)).Right;
+            void Layout(double width, double height) { root.Measure(new Size(width, height)); root.Arrange(new Rect(0, 0, width, height)); root.UpdateLayout(); }
+            pages.SelectedIndex = 0;
+            foreach (var (width, reveal) in new[] { (1080.0, false), (1080.0, true), (920.0, false), (920.0, true), (640.0, true) })
+            {
+                if ((bool)typeof(MainWindow).GetField("keyRevealed", flags)!.GetValue(window)! != reveal)
+                    typeof(MainWindow).GetMethod("ToggleKeyMask_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+                Layout(width, 640);
+                foreach (var button in barButtons)
+                    Check(button.ActualWidth > 0 && RightEdge(button) <= width + 0.5, $"{button.Name} must stay inside a {width}px window (key revealed: {reveal}).");
+                if (width == 920 && reveal)
+                    Check(commandBar.IsCompact && keyText.ActualWidth >= fullKey.DesiredSize.Width - 1, "At the minimum window width the revealed key must move to its own line and show in full.");
+                if (width == 640)
+                    Check(commandBar.IsCompact && keyText.ActualWidth < fullKey.DesiredSize.Width && keyText.ToolTip as string == fixture.ApiKey, "Below the minimum width the revealed key must trim and keep the full value in its tooltip.");
+                if (width == 920)
+                {
+                    var rowActions = Descendants((ListBox)window.FindName("AccountList")).OfType<Button>().Where(b => b.Content as string is "编辑" or "删除").ToArray();
+                    Check(rowActions.Length == 2 && rowActions.All(b => b.ActualWidth > 0 && RightEdge(b) <= width + 0.5), "Account row actions must stay inside the minimum-width window.");
+                }
+            }
+            typeof(MainWindow).GetMethod("ToggleKeyMask_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+            Check(keyText.Text.StartsWith("sk-local-••••", StringComparison.Ordinal) && keyText.ToolTip == null, "Re-masking must also drop the full-key tooltip.");
+            Layout(1080, 740);
+        }
         typeof(MainWindow).GetMethod("ToggleTheme_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
         Check(fixture.DarkTheme && ((SolidColorBrush)Application.Current.Resources["EpSurfaceBg"]!).Color == Color.FromRgb(0x1C, 0x24, 0x36), "Theme toggle must switch to the Midnight Navy palette.");
         typeof(MainWindow).GetMethod("ToggleTheme_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });

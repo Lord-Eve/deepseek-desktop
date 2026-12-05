@@ -53,6 +53,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     public MainWindow()
     {
         InitializeComponent();
+        FitToWorkArea();
         ApplyCurrentTheme();
         LoadSettings();
         LoadAccounts();
@@ -126,6 +127,19 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     }
 
     private void ShowWindow() { Show(); WindowState = WindowState.Normal; Activate(); }
+
+    // Small or highly scaled screens (e.g. 1366×768 at 125%) have less room than the default and minimum size;
+    // keep the whole window, title bar buttons included, inside the work area.
+    private void FitToWorkArea()
+    {
+        var area = SystemParameters.WorkArea;
+        if (area.Width <= 0 || area.Height <= 0) return;
+        MinWidth = Math.Min(MinWidth, area.Width);
+        MinHeight = Math.Min(MinHeight, area.Height);
+        Width = Math.Min(Width, area.Width);
+        Height = Math.Min(Height, area.Height);
+    }
+
     private Settings Clone() => settings.Clone();
     private bool IsSigningIn => grokLoginCancellation != null || buddyOperationCancellation != null || deepAiOperationCancellation != null;
     private bool CanMutateConfig => !quitting && !engine.IsRunning && !busy && !stopInProgress && !updating && !IsSigningIn;
@@ -165,8 +179,15 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void ToggleKeyMask_Click(object sender, RoutedEventArgs e)
     {
         keyRevealed = !keyRevealed;
-        ApiKeyBox.Text = FormatDisplayedApiKey();
+        ShowApiKey();
         KeyEyeIcon.Symbol = keyRevealed ? Wpf.Ui.Controls.SymbolRegular.EyeOff24 : Wpf.Ui.Controls.SymbolRegular.Eye24;
+    }
+
+    private void ShowApiKey()
+    {
+        ApiKeyBox.Text = FormatDisplayedApiKey();
+        // On very narrow windows the revealed key is trimmed; hovering still shows it whole.
+        ApiKeyBox.ToolTip = keyRevealed ? settings.ApiKey : null;
     }
 
     private void RefreshProviderChannelItems()
@@ -242,7 +263,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         ProxyBox.Text = settings.ProxyUrl;
         SearchEnabled.IsChecked = settings.SearchEnabled;
         EndpointBox.Text = settings.BaseUrl;
-        ApiKeyBox.Text = FormatDisplayedApiKey();
+        ShowApiKey();
         HintRootUrlText.Text = $"自动追加 /v1 的客户端请填 http://127.0.0.1:{settings.Port}";
         SnippetBox.Text =
             "$headers = @{ Authorization = 'Bearer <从顶栏复制的 Key>' }\n" +
@@ -436,7 +457,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         copying = true;
         try
         {
-            bool ok = await ClipboardWriter.CopyAsync(value);
+            bool ok = await ClipboardWriter.CopyAsync(value, new WindowInteropHelper(this).EnsureHandle());
             Tell(ok ? notice : "剪贴板正被其他程序占用，未能完成复制。请稍后重试，或暂时关闭剪贴板管理工具。");
             if (ok && button != null)
                 ShowCopyButtonFeedback(button);
