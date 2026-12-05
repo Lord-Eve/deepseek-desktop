@@ -187,6 +187,27 @@ await using (reuseGateway) using (reuseClient)
         Check(retried.IsSuccessStatusCode && reuseUpstream.LastConversation == "" && reuseUpstream.LastPrompt.Contains("[user]\n再说一遍") && reuseUpstream.LastPrompt.Contains("[system]\n只用中文"), "A rejected continuation must fall back to a new conversation with the full history.");
 }
 Check(reuseUpstream.Deletes >= 3, "Stopping must delete conversations that were kept for reuse.");
+// A continuation takes its kept conversation out of the reuse table. If its client leaves while it waits
+// for a busy account, nothing else refers to that conversation any more (verification/tla/QingyanScheduler.tla).
+var leftSettings = SettingsFor(); leftSettings.QingyanReuseConversation = true;
+var leftUpstream = new FakeUpstream();
+var (leftGateway, leftClient) = await Open(leftSettings, leftUpstream);
+await using (leftGateway) using (leftClient)
+{
+    using (var first = await Post(leftClient, """{"model":"qingyan-default","messages":[{"role":"user","content":"记住鲸鱼"}]}""")) Check(first.IsSuccessStatusCode && leftUpstream.Deletes == 0, "The first reply must be kept for reuse.");
+    leftUpstream.Mode = "wait";
+    var blocker = Post(leftClient, """{"model":"qingyan-default","messages":[{"role":"user","content":"另一个话题"}]}""");
+    await Until(() => leftUpstream.Chats == 2);
+    using (var leaving = new CancellationTokenSource(TimeSpan.FromMilliseconds(500)))
+    {
+        try { using var abandoned = await leftClient.PostAsync("chat/completions", new StringContent("""{"model":"qingyan-default","messages":[{"role":"user","content":"记住鲸鱼"},{"role":"assistant","content":"你好，世界🐳！"},{"role":"user","content":"我说了什么"}]}""", Encoding.UTF8, "application/json"), leaving.Token); }
+        catch (OperationCanceledException) { }
+    }
+    await Until(() => leftUpstream.Deletes == 1);
+    Check(leftUpstream.Chats == 2 && leftUpstream.Deletes == 1, "A continuation abandoned while its account was busy must delete the kept conversation it took.");
+    await leftGateway.DisposeAsync();
+    try { using var ignored = await blocker; } catch (HttpRequestException) { }
+}
 // An overloaded web service holds requests for minutes; the gateway must give up early instead of
 // answering long after the chat moved on.
 QingyanClient.FirstFrameTimeout = TimeSpan.FromSeconds(1); QingyanClient.IdleTimeout = TimeSpan.FromSeconds(1);

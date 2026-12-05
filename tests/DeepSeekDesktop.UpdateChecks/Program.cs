@@ -47,7 +47,7 @@ try
     Check(File.ReadAllText(Path.Combine(staged, UpdatePackage.Executable)) == "new-app", "A matching ZIP and checksum must extract the expected release layout.");
     File.AppendAllText(zip, "tamper");
     Reject(() => UpdatePackage.ExtractVerified(zip, checksum, new Version(0, 4, 0), Path.Combine(root, "bad-hash")), "A modified archive must fail checksum verification before extraction.");
-    foreach (string bad in new[] { package + "/../../escape.txt", package + "/C:/evil", package + "/source/CON.txt", "other-release/file.txt", package + "/file:stream", package + "/dot./file" })
+    foreach (string bad in new[] { package + "/../../escape.txt", package + "/C:/evil", package + "/source/CON.txt", package + "/source/COM¹.txt", package + "/source/lpt³.log", "other-release/file.txt", package + "/file:stream", package + "/dot./file" })
     {
         Archive(Required().Append((bad, "bad")).ToArray());
         string destination = Path.Combine(root, Guid.NewGuid().ToString("N"));

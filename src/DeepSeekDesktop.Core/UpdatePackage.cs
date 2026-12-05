@@ -62,7 +62,7 @@ public static class UpdatePackage
             if (relative.Length == 0) continue;
             foreach (string part in relative.Split('/'))
                 if (part.Length == 0 || part is "." or ".." || part.EndsWith('.') || part.EndsWith(' ') || part.Any(c => c < 32 || ":<>\"|?*".Contains(c)) ||
-                    Regex.IsMatch(part, @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                    Regex.IsMatch(part, @"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(\.|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
                     throw new InvalidDataException("更新包包含不安全的文件路径。");
             if (name.EndsWith('/')) continue;
             if (!names.Add(relative)) throw new InvalidDataException("更新包包含重复文件。");

@@ -76,6 +76,7 @@ public sealed class QingyanGateway : ILocalGateway
         bool acquired = false, counted = false, stored = false;
         Slot? selected = null;
         QingyanTurn? turn = null;
+        Kept? resume = null;
         try
         {
             if (!await GatewayHost.CheckLocalAccessAsync(context, settings.ApiKey, ready, "清言登录态正在校验，请稍候。", "qingyan_error", cancellation.Token)) return;
@@ -93,7 +94,7 @@ public sealed class QingyanGateway : ILocalGateway
             if (input.TryGetProperty("web_search_options", out var searchOptions) && searchOptions.ValueKind == JsonValueKind.Object && searchOptions.TryGetProperty("search_context_size", out var searchSize)) search = searchSize.ToString() != "none";
             if (tools.Enabled) search = false; // External tools belong to the client; do not substitute built-in search.
             bool reuse = settings.QingyanReuseConversation;
-            Kept? resume = null; int from = 0;
+            int from = 0;
             if (reuse)
                 lock (kept)
                     // Continue the conversation whose stored history this request extends; each entry is used once.
@@ -103,7 +104,7 @@ public sealed class QingyanGateway : ILocalGateway
                             if (found.Used > DateTimeOffset.UtcNow - KeptLifetime) { resume = found; from = j + 1; }
                             else _ = found.Slot.Client.DeleteAsync(found.Conversation);
                         }
-            if (Interlocked.Increment(ref pending) > 8) { Interlocked.Decrement(ref pending); if (resume != null) _ = resume.Slot.Client.DeleteAsync(resume.Conversation); await ErrorAsync(context, 429, "清言请求队列已满，请稍后重试。", cancellation.Token); return; }
+            if (Interlocked.Increment(ref pending) > 8) { Interlocked.Decrement(ref pending); if (resume != null) { _ = resume.Slot.Client.DeleteAsync(resume.Conversation); resume = null; } await ErrorAsync(context, 429, "清言请求队列已满，请稍后重试。", cancellation.Token); return; }
             try
             {
                 var queued = System.Diagnostics.Stopwatch.StartNew();
@@ -133,7 +134,7 @@ public sealed class QingyanGateway : ILocalGateway
                     if (!available) { await ErrorAsync(context, slots.All(s => Volatile.Read(ref s.State) == 3) ? 503 : 429, "清言账号不可用或已达到本机每小时请求上限。", cancellation.Token); return; }
                     if (selected == null && queued.Elapsed > QueueTimeout)
                     {
-                        if (resume != null) _ = resume.Slot.Client.DeleteAsync(resume.Conversation);
+                        if (resume != null) { _ = resume.Slot.Client.DeleteAsync(resume.Conversation); resume = null; }
                         log?.Invoke($"清言账号正忙，一条请求排队超过 {QueueTimeout.TotalSeconds:0} 秒，已放弃。");
                         await ErrorAsync(context, 503, $"清言账号正忙，排队超过 {QueueTimeout.TotalSeconds:0} 秒，已放弃本条请求，避免之后回复过时的消息。", cancellation.Token); return;
                     }
@@ -226,7 +227,10 @@ public sealed class QingyanGateway : ILocalGateway
             {
                 lock (kept)
                 {
-                    kept[tools.ReplyKey(reply, calls)] = new(selected, turn.Conversation, DateTimeOffset.UtcNow);
+                    // Identical requests can end in identical replies; keep the newer conversation and delete the other.
+                    string key = tools.ReplyKey(reply, calls);
+                    if (kept.Remove(key, out var replaced) && replaced.Conversation != turn.Conversation) _ = replaced.Slot.Client.DeleteAsync(replaced.Conversation);
+                    kept[key] = new(selected, turn.Conversation, DateTimeOffset.UtcNow);
                     while (kept.Count > KeptLimit)
                     {
                         var oldest = kept.MinBy(k => k.Value.Used);
@@ -263,6 +267,8 @@ public sealed class QingyanGateway : ILocalGateway
         catch (Exception ex)
         {
             if (turn is { Keep: true, Conversation.Length: > 0 } && !stored && selected != null) _ = selected.Client.DeleteAsync(turn.Conversation);
+            // A kept conversation taken for this request but never sent (the client left while it waited) is not kept any more.
+            else if (turn == null && resume != null) _ = resume.Slot.Client.DeleteAsync(resume.Conversation);
             if (counted) Interlocked.Increment(ref failed);
             if (selected != null) Volatile.Write(ref selected.State, ex is UpstreamException { Status: 401 } ? 3 : ex is OperationCanceledException ? 0 : 2);
             if (context.RequestAborted.IsCancellationRequested || lifetime.IsCancellationRequested) return;
