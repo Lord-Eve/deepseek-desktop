@@ -5,12 +5,18 @@ using System.Text.RegularExpressions;
 
 namespace DeepSeekDesktop.Core;
 
+// Cross-version wire contract: written by the currently installed desktop app (plan.json) and read by the
+// newly extracted staged updater. Property names/types and session markers (plan.json, ready, failed, complete)
+// must remain backward-compatible with v0.4.0+ desktop builds.
 public sealed record UpdatePlan(int ParentId, long ParentStarted, string InstallDirectory, string SessionDirectory, string Version, bool ResumeService);
 
 public static class UpdatePackage
 {
     public const string Executable = "DeepSeekDesktop.exe";
     public const string Updater = "DeepSeekDesktop.Updater.exe";
+    private static readonly TimeSpan DefaultFileRetryWindow = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan DefaultRollbackRetryWindow = TimeSpan.FromSeconds(15);
+    private static readonly Regex TemporarySuffix = new(@"\.update-[0-9a-f]{32}$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     public static bool Within(string child, string parent) => Path.GetFullPath(child).StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent)) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
@@ -82,11 +88,14 @@ public static class UpdatePackage
 
     // Only replace package files; unrelated files and the external DPAPI data directory are preserved.
     // Keep originals until the restarted application confirms that initialization succeeded.
-    public static async Task InstallAsync(string staged, string target, string backup, Func<Task> restart)
+    public static async Task InstallAsync(string staged, string target, string backup, Func<Task> restart, TimeSpan? retryWindow = null)
     {
+        TimeSpan effectiveRetry = retryWindow ?? DefaultFileRetryWindow;
+        TimeSpan rollbackRetry = retryWindow ?? DefaultRollbackRetryWindow;
         ValidateInstall(target, Path.GetDirectoryName(staged)!);
         NoLinks(staged); NoLinks(backup);
         if (Directory.Exists(backup)) throw new IOException("更新备份目录已经存在。");
+        CleanStaleTemporaries(target);
         var files = new List<string>();
         void Scan(string directory)
         {
@@ -106,7 +115,9 @@ public static class UpdatePackage
             {
                 string saved = Path.Combine(backup, relative);
                 Directory.CreateDirectory(Path.GetDirectoryName(saved)!);
-                File.Copy(destination, saved); originals.Add(relative);
+                await RetryLockAsync(() => File.Copy(destination, saved, true), effectiveRetry, destination);
+                File.SetAttributes(saved, FileAttributes.Normal);
+                originals.Add(relative);
             }
         }
         var touched = new List<string>();
@@ -119,14 +130,18 @@ public static class UpdatePackage
                 var missing = new Stack<string>();
                 for (string? dir = Path.GetDirectoryName(destination); dir != null && !Directory.Exists(dir); dir = Path.GetDirectoryName(dir)) missing.Push(dir);
                 foreach (string dir in missing) { Directory.CreateDirectory(dir); createdDirectories.Add(dir); }
-                string temporary = destination + ".update-" + Guid.NewGuid().ToString("N");
                 try
                 {
-                    File.Copy(Path.Combine(staged, relative), temporary);
-                    File.Move(temporary, destination, true);
+                    await ReplaceFileWithRetryAsync(Path.Combine(staged, relative), destination, effectiveRetry);
                     touched.Add(relative);
                 }
-                finally { if (File.Exists(temporary)) File.Delete(temporary); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    string message = IsTransientLock(ex, destination)
+                        ? $"无法替换文件 {relative}（可能正被资源管理器或安全软件占用）：{ex.Message}"
+                        : $"无法更新文件 {relative}：{ex.Message}";
+                    throw new IOException(message, ex);
+                }
             }
             await restart();
         }
@@ -140,8 +155,10 @@ public static class UpdatePackage
                     try
                     {
                         string destination = Path.Combine(target, relative);
-                        if (originals.Contains(relative)) File.Copy(Path.Combine(backup, relative), destination, true);
-                        else if (File.Exists(destination)) File.Delete(destination);
+                        if (originals.Contains(relative))
+                            await RetryLockAsync(() => File.Copy(Path.Combine(backup, relative), destination, true), rollbackRetry, destination);
+                        else if (File.Exists(destination))
+                            await RetryLockAsync(() => { if (File.Exists(destination)) File.Delete(destination); }, rollbackRetry, destination);
                     }
                     catch (Exception ex) { failures.Add(ex); }
                 }
@@ -152,6 +169,97 @@ public static class UpdatePackage
             catch (Exception rollback) { throw new AggregateException("更新及恢复失败，旧文件保留在更新备份目录。", installation, rollback); }
             throw;
         }
+    }
+
+    public static void CleanStaleTemporaries(string directory)
+    {
+        if (!Directory.Exists(directory)) return;
+        directory = Path.GetFullPath(directory);
+        // Same scope rules as ValidateInstall: never walk a whole drive or a Git workspace.
+        if (Path.GetPathRoot(directory) == Path.TrimEndingDirectorySeparator(directory) ||
+            Directory.Exists(Path.Combine(directory, ".git")) || File.Exists(Path.Combine(directory, ".git")))
+            return;
+        void Sweep(string current)
+        {
+            try { if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return; }
+            catch (IOException) { return; }
+            catch (UnauthorizedAccessException) { return; }
+            IEnumerable<string> entries;
+            try { entries = Directory.EnumerateFileSystemEntries(current); }
+            catch (IOException) { return; }
+            catch (UnauthorizedAccessException) { return; }
+            foreach (string entry in entries)
+            {
+                try
+                {
+                    var attributes = File.GetAttributes(entry);
+                    if ((attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    if ((attributes & FileAttributes.Directory) != 0) Sweep(entry);
+                    else if (TemporarySuffix.IsMatch(Path.GetFileName(entry))) TryDeleteQuietly(entry);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+        Sweep(directory);
+    }
+
+    private static async Task ReplaceFileWithRetryAsync(string source, string destination, TimeSpan retryWindow)
+    {
+        string temporary = destination + ".update-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            await RetryLockAsync(() => File.Copy(source, temporary, true), retryWindow, source);
+            await RetryLockAsync(() => File.Move(temporary, destination, true), retryWindow, destination);
+        }
+        finally
+        {
+            TryDeleteQuietly(temporary);
+        }
+    }
+
+    private static async Task RetryLockAsync(Action operation, TimeSpan retryWindow, string? targetPath)
+    {
+        var deadline = DateTime.UtcNow + (retryWindow < TimeSpan.Zero ? TimeSpan.Zero : retryWindow);
+        int delayMs = 80;
+        while (true)
+        {
+            try
+            {
+                operation();
+                return;
+            }
+            catch (Exception ex) when (IsTransientLock(ex, targetPath) && DateTime.UtcNow < deadline)
+            {
+                int remainingMs = (int)Math.Max(1, (deadline - DateTime.UtcNow).TotalMilliseconds);
+                await Task.Delay(Math.Min(delayMs, remainingMs));
+                delayMs = Math.Min(delayMs * 2, 500);
+            }
+        }
+    }
+
+    private static bool IsTransientLock(Exception ex, string? targetPath)
+    {
+        if (ex is FileNotFoundException or DirectoryNotFoundException or PathTooLongException or DriveNotFoundException)
+            return false;
+        if (targetPath != null && File.Exists(targetPath))
+        {
+            try { if ((File.GetAttributes(targetPath) & FileAttributes.ReadOnly) != 0) return false; }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        if (ex is UnauthorizedAccessException)
+            return true;
+        if (ex is IOException io)
+            return (io.HResult & 0xFFFF) is 32 or 33 or 5;
+        return false;
+    }
+
+    private static void TryDeleteQuietly(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 }
 

@@ -80,9 +80,44 @@ try
     using (var locked = new FileStream(Path.Combine(install, "locked.txt"), FileMode.Open, FileAccess.Read, FileShare.Read))
     {
         bool blocked = false;
-        try { await UpdatePackage.InstallAsync(lockedStage, install, Path.Combine(session, "backup-locked"), () => throw new Exception("Must not restart")); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { blocked = true; }
-        Check(blocked && File.ReadAllText(Path.Combine(install, "first.txt")) == "old-first" && File.ReadAllText(Path.Combine(install, "locked.txt")) == "old-locked", "A locked target must leave its original intact and restore any earlier replacements.");
+        string blockedMessage = "";
+        try { await UpdatePackage.InstallAsync(lockedStage, install, Path.Combine(session, "backup-locked"), () => throw new Exception("Must not restart"), TimeSpan.FromMilliseconds(150)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { blocked = true; blockedMessage = ex.Message; }
+        Check(blocked && blockedMessage.Contains("locked.txt", StringComparison.Ordinal) && File.ReadAllText(Path.Combine(install, "first.txt")) == "old-first" && File.ReadAllText(Path.Combine(install, "locked.txt")) == "old-locked", "A locked target must report the locked file, leave its original intact and restore any earlier replacements.");
     }
+    string transientStage = Path.Combine(session, "transient-stage"); Directory.CreateDirectory(transientStage);
+    File.WriteAllText(Path.Combine(transientStage, UpdatePackage.Executable), "recovered-after-transient-lock");
+    var transientLock = new FileStream(Path.Combine(install, UpdatePackage.Executable), FileMode.Open, FileAccess.Read, FileShare.Read);
+    var releaseLockTask = Task.Run(async () => { await Task.Delay(320); transientLock.Dispose(); });
+    bool transientRestarted = false;
+    await UpdatePackage.InstallAsync(transientStage, install, Path.Combine(session, "backup-transient"), () => { transientRestarted = true; return Task.CompletedTask; });
+    await releaseLockTask;
+    Check(transientRestarted && File.ReadAllText(Path.Combine(install, UpdatePackage.Executable)) == "recovered-after-transient-lock" && !Directory.EnumerateFiles(install, "*.update-*").Any(), "Transient post-exit or antivirus file locks must be retried to completion without leaving temporary files.");
+    string readOnlyTarget = Path.Combine(install, "readonly.txt");
+    File.WriteAllText(readOnlyTarget, "old-readonly");
+    File.SetAttributes(readOnlyTarget, FileAttributes.ReadOnly);
+    try
+    {
+        string roStage = Path.Combine(session, "ro-stage"); Directory.CreateDirectory(roStage);
+        File.WriteAllText(Path.Combine(roStage, "readonly.txt"), "new-readonly");
+        var sw = Stopwatch.StartNew();
+        string roError = "";
+        try { await UpdatePackage.InstallAsync(roStage, install, Path.Combine(session, "backup-ro"), () => throw new Exception("Must not restart")); }
+        catch (IOException ex) { roError = ex.Message; }
+        sw.Stop();
+        Check(roError.Length > 0 && !roError.Contains("占用", StringComparison.Ordinal) && sw.Elapsed < TimeSpan.FromSeconds(2) && File.ReadAllText(readOnlyTarget) == "old-readonly", "Permanent non-lock errors such as read-only targets must fail immediately without waiting out the lock retry window or blaming Explorer/antivirus.");
+    }
+    finally
+    {
+        File.SetAttributes(readOnlyTarget, FileAttributes.Normal);
+        File.Delete(readOnlyTarget);
+    }
+    string staleTemp = Path.Combine(install, "DeepSeekDesktop.exe.update-0123456789abcdef0123456789abcdef");
+    string userDraft = Path.Combine(install, "notes.update-draft.txt");
+    File.WriteAllText(staleTemp, "stale-temp");
+    File.WriteAllText(userDraft, "keep-user-draft");
+    UpdatePackage.CleanStaleTemporaries(install);
+    Check(!File.Exists(staleTemp) && File.Exists(userDraft), "CleanStaleTemporaries must remove leftover .update-<32hex> files without touching unrelated user files.");
     Directory.CreateDirectory(Path.Combine(install, ".git"));
     Reject(() => UpdatePackage.ValidateInstall(install, session), "Self-update must refuse a Git workspace."); Directory.Delete(Path.Combine(install, ".git"));
     Reject(() => UpdatePackage.ValidateInstall(install, Path.Combine(install, "cache")), "The update cache must stay outside the installation.");
@@ -107,8 +142,18 @@ try
     File.Copy(Path.Combine(liveStage, "DeepSeekDesktop.UpdateChecks.exe"), Path.Combine(liveStage, UpdatePackage.Executable));
     File.WriteAllText(Path.Combine(liveInstall, UpdatePackage.Executable), "old-fixture");
     using var parent = Process.Start(new ProcessStartInfo("cmd.exe", "/c ping -n 30 127.0.0.1 >nul") { UseShellExecute = false, CreateNoWindow = true })!;
-    var plan = new UpdatePlan(parent.Id, parent.StartTime.ToUniversalTime().Ticks, liveInstall, liveSession, "0.4.0", false);
-    string planFile = Path.Combine(liveSession, "plan.json"); File.WriteAllText(planFile, JsonSerializer.Serialize(plan, UpdatePlanJsonContext.Default.UpdatePlan));
+    // Feed a frozen v0.4.0–v1.0.0 wire-format JSON payload so any breaking change to UpdatePlan's contract is caught.
+    string planFile = Path.Combine(liveSession, "plan.json");
+    string frozenWireJson =
+        "{" +
+        $"\"ParentId\":{parent.Id}," +
+        $"\"ParentStarted\":{parent.StartTime.ToUniversalTime().Ticks}," +
+        $"\"InstallDirectory\":{JsonSerializer.Serialize(liveInstall)}," +
+        $"\"SessionDirectory\":{JsonSerializer.Serialize(liveSession)}," +
+        "\"Version\":\"0.4.0\"," +
+        "\"ResumeService\":false" +
+        "}";
+    File.WriteAllText(planFile, frozenWireJson);
     var helperInfo = new ProcessStartInfo(Path.Combine(liveSession, UpdatePackage.Updater)) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = liveSession };
     helperInfo.ArgumentList.Add(planFile);
     using var helper = Process.Start(helperInfo)!;
