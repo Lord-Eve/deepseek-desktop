@@ -14,6 +14,16 @@ env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
   PYTHONUTF8: '1'
 jobs:
+  formal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Prove the architecture (Lean) and model-check the business logic (TLA+)
+        run: python verification/run.py
   desktop:
     runs-on: windows-latest
     timeout-minutes: 20
@@ -31,6 +41,13 @@ jobs:
       - name: Build, check native behavior, and package
         shell: powershell
         run: ./tools/publish-windows.ps1
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: e2e-failure-evidence
+          if-no-files-found: ignore
+          retention-days: 3
+          path: artifacts/e2e/
       - uses: actions/upload-artifact@v7
         with:
           name: DeepSeekDesktop-win-x64

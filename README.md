@@ -132,6 +132,13 @@ dotnet run --project tests/DeepSeekDesktop.BuddyChecks -c Release
 dotnet run --project tests/DeepSeekDesktop.DeepAiChecks -c Release
 dotnet run --project tests/DeepSeekDesktop.UiChecks -c Release
 dotnet run --project tests/DeepSeekDesktop.UpdateChecks -c Release
+dotnet run --project tests/DeepSeekDesktop.E2E -c Release
+```
+
+形式化验证（Lean 证明架构设计，TLA+ 模型检查服务启停、软件内更新与清言调度；需要 Python 与 Java 11+，Lean 由 elan 或脚本按固定版本获取），详见 [形式化验证](verification/README.md)：
+
+```powershell
+python verification/run.py
 ```
 
 DeepSeek 固定引擎契约检查：
