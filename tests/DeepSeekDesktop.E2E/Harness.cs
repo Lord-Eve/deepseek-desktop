@@ -198,10 +198,8 @@ internal sealed class Harness(string app, bool clipboard, string artifacts) : ID
             {
                 var type = child.Properties.ControlType.ValueOrDefault;
                 string id = child.Properties.AutomationId.ValueOrDefault ?? "";
-                string className = child.Properties.ClassName.ValueOrDefault ?? "";
-                // Template parts, scroll bars and WPF-UI's title bar chrome (its own buttons are checked above).
-                if (id.StartsWith("PART_", StringComparison.Ordinal) || id == "WindowTitleBar" || className.StartsWith("TitleBar", StringComparison.Ordinal)
-                    || type == ControlType.ScrollBar || type == ControlType.TitleBar) continue;
+                // Template parts and scroll bars are parts of the control that owns them.
+                if (id.StartsWith("PART_", StringComparison.Ordinal) || type == ControlType.ScrollBar) continue;
                 bool interactive = type is ControlType.Button or ControlType.CheckBox or ControlType.RadioButton or ControlType.Edit or ControlType.ComboBox or ControlType.ListItem or ControlType.Hyperlink
                     || child.Patterns.ExpandCollapse.IsSupported;
                 if (interactive && string.IsNullOrWhiteSpace(child.Properties.Name.ValueOrDefault))

@@ -205,13 +205,13 @@
           </Border>
 
           <!-- Chromeless Page Host -->
-          <TabControl x:Name="Pages" Grid.Row="1" Background="Transparent" BorderThickness="0" SelectedIndex="0">
-            <TabControl.Template>
+          <!-- A TabControl that UI Automation (screen readers) sees as a pane showing the selected page. -->
+          <local:PageHost x:Name="Pages" Grid.Row="1" Style="{DynamicResource {x:Type TabControl}}" Background="Transparent" BorderThickness="0" SelectedIndex="0">
+            <local:PageHost.Template>
               <ControlTemplate TargetType="TabControl">
-                <!-- The part name lets UI Automation (screen readers) reach the selected page's content. -->
                 <ContentPresenter x:Name="PART_SelectedContentHost" ContentSource="SelectedContent" />
               </ControlTemplate>
-            </TabControl.Template>
+            </local:PageHost.Template>
 
             <!-- PAGE 0: 通道与账号 (Master-Detail Split Workspace) -->
             <TabItem Header="通道与账号">
@@ -667,7 +667,7 @@
                 </StackPanel>
               </ScrollViewer>
             </TabItem>
-          </TabControl>
+          </local:PageHost>
         </Grid>
       </Grid>
     </Grid>

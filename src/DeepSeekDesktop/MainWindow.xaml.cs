@@ -79,7 +79,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             ApplyRotatedSettings(candidate);
         });
         engine.BuddyTokensChanged += (id, tokens) => Dispatcher.Invoke(() => SaveBuddyTokens(settings.Provider, id, tokens));
-        Loaded += (_, _) => Initialize();
+        Loaded += (_, _) => { NameCaptionButtons(); Initialize(); };
         timer.Tick += async (_, _) => await RefreshAsync();
     }
 
@@ -127,6 +127,23 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     }
 
     private void ShowWindow() { Show(); WindowState = WindowState.Normal; Activate(); }
+
+    // WPF-UI's caption buttons have no accessible names, so screen readers announced three unnamed buttons.
+    private void NameCaptionButtons()
+    {
+        var pending = new Stack<DependencyObject>();
+        pending.Push(WindowTitleBar);
+        while (pending.Count > 0)
+        {
+            var node = pending.Pop();
+            if (node is FrameworkElement element && element.Name switch
+            {
+                "TitleBarMinimizeButton" => "最小化", "TitleBarMaximizeButton" => "最大化", "TitleBarCloseButton" => "关闭", _ => null
+            } is string label)
+                System.Windows.Automation.AutomationProperties.SetName(element, label);
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++) pending.Push(VisualTreeHelper.GetChild(node, i));
+        }
+    }
 
     // Small or highly scaled screens (e.g. 1366×768 at 125%) have less room than the default and minimum size;
     // keep the whole window, title bar buttons included, inside the work area.
