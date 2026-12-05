@@ -1,0 +1,16 @@
+{
+  "lean": {
+    "version": "4.36.0",
+    "downloads": {
+      "linux-x64": {
+        "url": "https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.zip",
+        "sha256": "92a996be487b48e1c2f2985be6b150490475c94d02f5a5e26665a9dab780902a"
+      }
+    }
+  },
+  "tla2tools": {
+    "version": "1.8.0",
+    "url": "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar",
+    "sha256": "05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e"
+  }
+}

@@ -16,3 +16,5 @@ __pycache__/
 fixture.toml
 .vs/
 *.suo
+verification/.tools/
+verification/lean/.lake/

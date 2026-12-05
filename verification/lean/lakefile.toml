@@ -1,0 +1,7 @@
+name = "eveproxy-verification"
+version = "0.1.0"
+defaultTargets = ["EveProxy"]
+
+# Core Lean only: no Mathlib or other dependencies, so the proofs build offline in a few seconds.
+[[lean_lib]]
+name = "EveProxy"

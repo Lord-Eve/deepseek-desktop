@@ -1,0 +1,78 @@
+# 形式化验证
+
+本目录用 **Lean 4** 证明架构设计的关键性质，用 **TLA+**（TLC 模型检查）穷举检查业务流程的并发与失败路径。用户界面与交互由 `tests/DeepSeekDesktop.E2E` 的端到端检查覆盖（见文末）。
+
+## 运行
+
+```powershell
+python verification/run.py           # 事实一致性 + Lean 证明 + TLC 模型检查
+python verification/run.py --lean    # 只检查事实与 Lean
+python verification/run.py --tla     # 只运行 TLC
+```
+
+- Lean 固定为 4.36.0（`lean/lean-toolchain`）。PATH 中已有匹配版本的 `lake`（例如安装了 elan）时直接使用；否则在 Linux x64 上下载 `toolchain.json` 固定的发布包到 `verification/.tools/` 并校验 SHA-256。Windows 与 macOS 请先安装 [elan](https://lean-lang.org/install)。
+- TLC 需要 Java 11 及以上，`tla2tools.jar` 1.8.0 同样按 `toolchain.json` 固定版本与校验和下载，也可用环境变量 `TLA2TOOLS` 指向本地副本。
+- 全部检查只读取仓库文件，不连接任何上游服务、不读取凭据；Lean 构建开启“警告即失败”，源码中不允许出现 `sorry`、`admit` 或 `native_decide`。
+- CI：`Windows build and checks` 与 `Release Windows desktop` 工作流的 `formal` 任务在 Ubuntu 上运行同一命令，发布任务依赖其通过。
+
+## Lean：架构设计
+
+### 代码事实
+
+`extract_architecture.py` 读取全部 `.csproj` 与 `src/` 下的 C# 源码，生成 `lean/EveProxy/Extracted.lean`（已提交，便于在评审中看到架构变化）。脚本只转录事实，不做判断；找不到的守卫记录为“不存在”。`Conformance.lean` 逐条用 `decide` 检查事实是否符合设计，违反时构建失败并给出规则名。修改项目引用、监听地址、鉴权顺序、更新守卫或压缩包校验后：
+
+```powershell
+python verification/extract_architecture.py          # 重新生成事实
+python verification/extract_architecture.py --check  # CI 用：确认已提交的事实与代码一致
+```
+
+### 证明了什么
+
+| 设计 | 文件 | 结论 |
+| --- | --- | --- |
+| 工程分层：Core → Gateway / Updater → 桌面壳层 → 测试 | `Architecture/Rules.lean` | 依赖图无环；产品代码不依赖测试；更新器只依赖 Core，永远不会加载它要替换的网关或桌面程序；Core、Gateway 及其全部依赖可在 Linux 运行；只有桌面壳层使用 UI 框架、只有 Gateway 托管 HTTP；产品 NuGet 依赖限于白名单（桌面 `WPF-UI`）；桌面与更新器版本一致 |
+| 本地 API 信任边界 | `Security/Model.lean` | 所有监听（Kestrel、端口探测、引擎 TOML）都绑定回环；四个 C# 网关在读取请求或写回响应前都先调用 `CheckLocalAccessAsync`；在“本地 Key → 跨源 → 就绪”的检查顺序下，被放行的请求必然携带正确的本地 Key、不来自网页、且服务已就绪，缺少 Key 的调用方无论服务是否就绪都只得到同一个 401；管理 JWT 只发往 `/admin/`，本地 Key 只发往 `/v1/`；引擎 CORS 为空、网页登录被禁用、管理密钥 256 位、本地 Key 192 位 |
+| 更新路径 | `Update/Paths.lean`、`Update/Guards.lean` | `UpdatePackage.Within` 的字符串前缀判断（追加分隔符、忽略大小写）恰好等价于“按路径分段严格位于其内”，并给出不追加分隔符时把 `C:\app2` 误判为位于 `C:\app` 之内的反例；从代码实际执行的判断出发证明：`PrepareAsync` 守卫通过后，更新的任何写入、替换、删除以及运行目录清理都不会触及 `settings.dpapi`；`ValidateInstall` 通过后安装目录与更新会话互不重叠 |
+| 更新包解压 | `Update/Zip.lean` | 通过逐段校验的 ZIP 条目都解压到暂存目录内且名称不变（`..`、盘符、尾随点与空格、分隔符替换均无法逃逸），并给出未校验条目逃逸的反例；Microsoft 文档列出的全部设备名（含 `COM¹²³`、`LPT¹²³`，任意大小写与扩展名）都会被拒绝 |
+
+## TLA+：业务逻辑
+
+每个模型都按 C# 代码的 await 点划分原子步骤（同一线程上两次 await 之间的代码是一步），用户、操作系统与上游的动作可在任意时刻发生。
+
+| 模型 | 对应代码 | 检查的性质 |
+| --- | --- | --- |
+| `QingyanScheduler.tla` | `QingyanGateway.HandleAsync` | 同一账号不重叠；排队数不超过上限；任意时间窗口内不超过本机每小时上限；排队超时的请求不会被发送（不回复过时消息）；续接的网页会话只发往所属账号；被保留用于续接的网页会话不会变成无人负责删除的孤儿 |
+| `ServiceLifecycle.tla` | `MainWindow.Service.cs`、`Initialize`、`QuitAsync`、`EngineHost`、`ServiceLaunch` | 引擎启动/停止互斥；点击停止后始终记住“停止”，与之重叠的启动、`--start-service`、更新恢复与重新启动都不会覆盖；退出不算停止，且程序退出时引擎已停止；自动启动失败不弹窗；每次启动、停止与退出都会结束 |
+| `UpdateInstall.tla` | 更新器 `Program.cs`、`UpdatePackage.InstallAsync`、`UpdateService.ConfirmRestart` | 旧程序可能仍在运行时不触碰任何文件；确认完成前被覆盖的原文件始终在备份中；只在一致的安装上启动程序（新版全部为新文件、回滚后重启的旧版全部为原文件）；`complete` 意味着新版本已确认运行；更新器必然结束，结果为全部新版、全部原版，或回滚失败时原文件仍在备份中 |
+
+首行带 `EXPECT:` 的配置必须违反指定性质，用来证明这些性质能发现问题而不是空洞成立：
+
+- `QingyanSchedulerUnfixed.cfg`：修复前的代码，TLC 找到 8 步的会话泄漏反例。
+- `ServiceLifecycleNoStopGuard.cfg`、`ServiceLifecycleNoQuitGuard.cfg`：分别去掉代码中的 `stops == stopRequests` 与 `!quitting` 守卫后，“记住停止”和“退出不改变记忆状态”被违反。
+- `UpdateInstallUserLaunch.cfg`：已知限制，见下文。
+
+## 本次验证发现并已修复的问题
+
+1. **清言续接会话泄漏**（TLA+）：开启“复用网页会话”时，续接请求会把保留的网页会话从保留表中取出；若客户端在等待账号期间断开，或两次相同请求得到相同回复而覆盖同一保留键，该会话既不在保留表中也不会被删除，永久留在用户的网页历史里。现于请求结束时删除未发送的会话，覆盖保留键时删除被替换的会话；`GatewayChecks` 新增对应回归检查。
+2. **更新包设备名校验不完整**（Lean）：校验正则只拒绝 `COM1–9`、`LPT1–9`，未覆盖 Windows 同样保留的 `COM¹²³`、`LPT¹²³`。现已补齐，`UpdateChecks` 新增用例。
+3. **读屏软件无法通过 UI 自动化切换页面和清言开关**（E2E）：WPF 的自动化“选择/切换”只改变选中状态而不触发 `Click`，侧栏导航与两个清言开关只响应 `Click`。现同时响应 `Checked`/`Unchecked`，并为仅含图标或布局内容的按钮、输入框补充无障碍名称。
+
+## 边界
+
+- Lean 证明针对模型。代码与模型通过提取的事实对应：分层、监听地址、鉴权调用与顺序、凭据路由、更新守卫与解压规则由脚本从源码读取；守卫内部语义（如 `GetFullPath` 产生规范化路径、大小写映射不会把字符映射成 `\`）作为显式前提写在定理中。它不等于对 C# 编译产物的完整验证。
+- TLC 在有限参数下穷举（例如 3 个请求、2 个账号、3 次启动），能覆盖这些参数内的全部交错；更大的规模由模型的对称性与归纳论证支持，未做机器证明。
+- `UpdateInstallUserLaunch.cfg` 展示了一个设计上未防护的窗口：旧程序退出后、更新器重启新程序前，用户手动双击启动程序，会运行在半新半旧的文件上（文件占用通常会导致更新回滚或提示手动恢复）。窗口通常只有几秒。
+- 真实网络、上游协议与账号风控、Windows 文件系统的全部语义、多显示器 DPI 不在形式化范围内。
+
+## 端到端界面检查
+
+`tests/DeepSeekDesktop.E2E` 只在 Windows 运行，通过 UI Automation 驱动真实的 `DeepSeekDesktop.exe`，按用户与读屏软件的方式操作。打包脚本在压缩前直接检查待发布的程序目录，并确认检查前后目录内容不变。
+
+```powershell
+dotnet run --project tests/DeepSeekDesktop.E2E -c Release                                  # 驱动编译输出
+dotnet run --project tests/DeepSeekDesktop.E2E -c Release -- --app dist\...\DeepSeekDesktop.exe
+```
+
+每次启动都使用临时数据目录与 DPAPI 加密的虚构设置、空闲回环端口、去掉代理变量，以及一个只报告“发现 99.0.0”且拒绝下载的伪造 `gh`，不连接任何上游、不读取用户设置。剪贴板只在传入 `--clipboard`（CI）时写入。失败时截图与 UI 自动化树保存在 `artifacts/e2e/`，CI 失败时作为工作流产物上传。
+
+覆盖：窗口适配屏幕、版本显示、空账号引导、DPAPI 加密落盘、启动时发现新版并跳转、读屏方式切换页面、Key 默认掩码与显示、主题切换与保存、账号校验提示与保存后不显示密码和 device_id、切换通道保留账号、清言开关保存、端口校验与连接提示同步、复制反馈（CI）、最小宽度顶栏不溢出、退出后重开保留设置且不自动启动、关闭到托盘与单实例提示；记住的服务随程序启动、本地 Key / 跨源 / 仅回环监听、探测接口不发对话、停止与手动启动的记忆、退出不算停止、`--tray`、`--start-service` 唤起已运行实例且不改记忆状态、强制结束释放端口；以及每个页面上可交互控件都有无障碍名称。

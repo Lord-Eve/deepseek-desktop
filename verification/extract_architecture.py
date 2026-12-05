@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""Transcribe architecture facts from the repository into Lean.
+
+Reads every .csproj under src/ and tests/ and the C# sources under src/, and writes
+verification/lean/EveProxy/Extracted.lean. The script only records what it finds; the Lean files
+decide whether the facts conform to the design (EveProxy/Conformance.lean). A fact that cannot be
+found is recorded as absent, so a refactor that removes a guard fails a named Lean rule.
+
+Usage:
+    python verification/extract_architecture.py          # regenerate the Lean facts
+    python verification/extract_architecture.py --check  # fail if the committed facts are stale
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+OUTPUT = ROOT / "verification" / "lean" / "EveProxy" / "Extracted.lean"
+UI_PACKAGES = {"WPF-UI"}
+
+
+class ExtractionError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- C# text helpers
+
+def mask(text: str) -> str:
+    """Blank out comments and the contents of string and char literals, keeping offsets and delimiters.
+
+    Braces, parentheses and semicolons that remain are code, so they can be matched reliably.
+    """
+    out = list(text)
+    i, n = 0, len(text)
+
+    def blank(a: int, b: int) -> None:
+        for k in range(a, b):
+            if out[k] != "\n":
+                out[k] = " "
+
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            blank(i, j)
+            i = j
+        elif text.startswith('"""', i):
+            j = text.find('"""', i + 3)
+            j = n if j < 0 else j + 3
+            blank(i + 3, j - 3)
+            i = j
+        elif c in "$@" or c == '"':
+            # Prefixes: @"..." verbatim, $"..." interpolated, $@"..." / @$"..." both.
+            k = i
+            verbatim = interpolated = False
+            while k < n and text[k] in "$@":
+                verbatim |= text[k] == "@"
+                interpolated |= text[k] == "$"
+                k += 1
+            if k >= n or text[k] != '"' or (k > i and text[i - 1:i].isalnum()):
+                i += 1
+                continue
+            i = _skip_string(text, k + 1, verbatim, interpolated, blank)
+        elif c == "'":
+            j = i + 1
+            while j < n and text[j] != "'":
+                j += 2 if text[j] == "\\" else 1
+            blank(i + 1, j)
+            i = j + 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _skip_string(text: str, start: int, verbatim: bool, interpolated: bool, blank) -> int:
+    """Return the index after the closing quote of a string literal whose body starts at `start`."""
+    i, n = start, len(text)
+    while i < n:
+        c = text[i]
+        if verbatim and c == '"' and text[i + 1:i + 2] == '"':
+            i += 2
+        elif not verbatim and c == "\\":
+            i += 2
+        elif c == '"':
+            blank(start, i)
+            return i + 1
+        elif interpolated and c == "{" and text[i + 1:i + 2] == "{":
+            i += 2
+        elif interpolated and c == "{":
+            depth, i = 1, i + 1
+            while i < n and depth:
+                if text[i] == '"':
+                    i = _skip_string(text, i + 1, False, False, lambda a, b: None)
+                    continue
+                depth += {"{": 1, "}": -1}.get(text[i], 0)
+                i += 1
+        else:
+            i += 1
+    raise ExtractionError("unterminated string literal")
+
+
+def squash(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def member_body(text: str, signature: str, where: str) -> str:
+    """Source of the member whose declaration matches `signature`: a block body or an `=>` expression."""
+    masked = mask(text)
+    m = re.search(signature, masked)
+    if not m:
+        raise ExtractionError(f"{where}: declaration not found: {signature}")
+    i = m.end()
+    depth = 0
+    while i < len(masked):  # finish the parameter list
+        ch = masked[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                i += 1
+                break
+            depth -= 1
+        i += 1
+    rest = masked[i:]
+    arrow = re.match(r"\s*=>", rest)
+    if arrow:
+        start = i + arrow.end()
+        depth = 0
+        for j in range(start, len(masked)):
+            ch = masked[j]
+            if ch in "({[":
+                depth += 1
+            elif ch in ")}]":
+                depth -= 1
+            elif ch == ";" and depth == 0:
+                return text[start:j]
+        raise ExtractionError(f"{where}: unterminated expression body")
+    open_brace = masked.find("{", i)
+    depth = 0
+    for j in range(open_brace, len(masked)):
+        if masked[j] == "{":
+            depth += 1
+        elif masked[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace + 1:j]
+    raise ExtractionError(f"{where}: unterminated block body")
+
+
+def call_args(text: str, start: int) -> list[str]:
+    """Top-level arguments of the call whose opening parenthesis is at `start`."""
+    masked = mask(text)
+    depth, args, current = 0, [], start + 1
+    for j in range(start, len(masked)):
+        ch = masked[j]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                args.append(text[current:j])
+                return [squash(a) for a in args]
+        elif ch == "," and depth == 1:
+            args.append(text[current:j])
+            current = j + 1
+    raise ExtractionError("unterminated call")
+
+
+def csharp_string(literal: str) -> str:
+    """Value of a regular C# string literal body (without quotes)."""
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t", "\\": "\\", '"': '"', "'": "'"}.get(m.group(1), m.group(1)), literal)
+
+
+def read(rel: str) -> str:
+    path = ROOT / rel
+    if not path.exists():
+        raise ExtractionError(f"missing source file {rel}")
+    return path.read_text(encoding="utf-8-sig")
+
+
+# --------------------------------------------------------------------------- projects
+
+def projects() -> list[dict]:
+    found = []
+    for role, folder in (("product", "src"), ("harness", "tests")):
+        for csproj in sorted((ROOT / folder).glob("*/*.csproj")):
+            found.append(project(role, csproj))
+    return found
+
+
+def project(role: str, path: Path) -> dict:
+    root = ET.parse(path).getroot()
+
+    def values(tag: str) -> list[str]:
+        return [e.text.strip() for e in root.iter(tag) if e.text and e.text.strip()]
+
+    frameworks = [f for v in values("TargetFramework") + values("TargetFrameworks") for f in v.split(";") if f]
+    flag = lambda tag: any(v.lower() == "true" for v in values(tag))
+    packages = sorted(e.get("Include") for e in root.iter("PackageReference") if e.get("Include"))
+    references = []
+    for e in root.iter("ProjectReference"):
+        target = (path.parent / e.get("Include").replace("\\", "/")).resolve()
+        references.append(target.stem)
+    linked = []
+    for e in root.iter("Compile"):
+        include = (e.get("Include") or "").replace("\\", "/")
+        if include.startswith(".."):
+            linked.append((path.parent / include).resolve().relative_to(ROOT).as_posix())
+    versions = values("Version")
+    return {
+        "name": path.stem,
+        "role": role,
+        "windowsOnly": bool(frameworks) and all(f.endswith("-windows") for f in frameworks),
+        "usesUi": flag("UseWPF") or flag("UseWindowsForms") or any(p in UI_PACKAGES for p in packages),
+        "hostsHttp": any(e.get("Include") == "Microsoft.AspNetCore.App" for e in root.iter("FrameworkReference")),
+        "packages": packages,
+        "references": sorted(references),
+        "linkedSources": sorted(linked),
+        "version": versions[0] if versions else None,
+    }
+
+
+# --------------------------------------------------------------------------- security facts
+
+LOOPBACK_EXPRESSIONS = {"IPAddress.Loopback", "IPAddress.IPv6Loopback", '"127.0.0.1"', '"localhost"', '"[::1]"'}
+
+
+def listeners() -> list[dict]:
+    sites = []
+    for path in sorted((ROOT / "src").rglob("*.cs")):
+        if {"bin", "obj"} & set(path.parts):
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8-sig")
+        masked = mask(text)
+        for api, pattern in (("Kestrel.Listen", r"\.Listen\("), ("TcpListener", r"\bnew TcpListener\("),
+                             ("Kestrel.ListenAnyIP", r"\bListenAnyIP\("), ("Kestrel.ListenLocalhost", r"\bListenLocalhost\("),
+                             ("UseUrls", r"\bUseUrls\("), ("HttpListener", r"\bnew HttpListener\("), ("Socket.Bind", r"\.Bind\(")):
+            for m in re.finditer(pattern, masked):
+                args = call_args(text, m.end() - 1)
+                if api == "Kestrel.ListenLocalhost":
+                    address = "loopback"
+                elif api in ("Kestrel.Listen", "TcpListener") and args and args[0] in LOOPBACK_EXPRESSIONS:
+                    address = "loopback"
+                else:
+                    address = args[0] if args and args[0] else api
+                sites.append({"file": rel, "api": api, "address": address})
+    settings = read("src/DeepSeekDesktop.Core/Settings.cs")
+    m = re.search(r'\[server\]\\nhost = \\"([^\\"]*)\\"', settings)
+    host = m.group(1) if m else "not found"
+    sites.append({"file": "src/DeepSeekDesktop.Core/Settings.cs", "api": "engine.toml [server] host",
+                  "address": "loopback" if host == "127.0.0.1" else host})
+    return sites
+
+
+def admission() -> list[tuple[str, int]]:
+    body = member_body(read("src/DeepSeekDesktop.Gateway/GatewayInfrastructure.cs"),
+                       r"\bTask<bool> CheckLocalAccessAsync\(", "CheckLocalAccessAsync")
+    order = []
+    for m in re.finditer(r"if \((.*?)\)\s*\{\s*await OpenAiSse\.WriteErrorAsync\(context, (\d+),", squash(body)):
+        condition, status = m.group(1).strip(), int(m.group(2))
+        kind = {"!IsAuthorizedBearer(context, apiKey)": "bearer",
+                'context.Request.Headers.ContainsKey("Origin")': "origin",
+                "!ready": "ready"}.get(condition)
+        if kind is None:
+            raise ExtractionError(f"CheckLocalAccessAsync: unrecognized check `{condition}`")
+        order.append((kind, status))
+    return order
+
+
+REQUEST_USES = [r"context\.Request\.", r"context\.Response\.", r"\bErrorAsync\(", r"\bChunkAsync\(",
+                r"WriteAsJsonAsync\(", r"JsonDocument\.ParseAsync\("]
+
+
+def gateway_handlers() -> list[dict]:
+    handlers = []
+    for path in sorted((ROOT / "src" / "DeepSeekDesktop.Gateway").glob("*.cs")):
+        text = path.read_text(encoding="utf-8-sig")
+        for cls in re.findall(r"\bclass (\w+)\s*:\s*ILocalGateway\b", mask(text)):
+            try:
+                body = member_body(text, r"\bTask HandleAsync\(HttpContext context", cls)
+            except ExtractionError:
+                handlers.append({"gateway": cls, "guardedFirst": False, "checksLocalKey": False, "checksReady": False})
+                continue
+            masked = mask(body)
+            guard = re.search(r"if \(!await GatewayHost\.CheckLocalAccessAsync\(", masked)
+            first_use = min((m.start() for p in REQUEST_USES for m in re.finditer(p, masked)), default=len(masked))
+            args = call_args(body, guard.end() - 1) if guard else []
+            ends_with_return = bool(guard) and re.match(r"\s*\)\s*return\s*;", masked[_call_end(masked, guard.end() - 1):]) is not None
+            handlers.append({
+                "gateway": cls,
+                "guardedFirst": bool(guard) and guard.start() < first_use and ends_with_return,
+                "checksLocalKey": len(args) > 1 and args[1] == "settings.ApiKey",
+                "checksReady": len(args) > 2 and args[2] == "ready",
+            })
+    return handlers
+
+
+def _call_end(masked: str, start: int) -> int:
+    depth = 0
+    for j in range(start, len(masked)):
+        if masked[j] == "(":
+            depth += 1
+        elif masked[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    raise ExtractionError("unterminated call")
+
+
+def engine_requests() -> list[dict]:
+    text = read("src/DeepSeekDesktop/EngineHost.cs")
+    requests = []
+    for m in re.finditer(r"\bRequest\(HttpMethod\.\w+,", mask(text)):
+        args = call_args(text, m.start() + len("Request"))
+        literals = re.findall(r'"((?:[^"\\]|\\.)*)"', args[1])
+        admin = len(args) > 2 and args[2] in ("true", "admin: true")
+        requests.append({"paths": literals, "credential": "adminJwt" if admin else "localApiKey"})
+    return requests
+
+
+def engine_config() -> dict:
+    settings = read("src/DeepSeekDesktop.Core/Settings.cs")
+    engine = read("src/DeepSeekDesktop/EngineHost.cs")
+    cors = re.search(r"cors_origins = \[([^\]]*)\]", settings)
+    password = re.search(r'password_hash = \\"([^\\"]*)\\"', settings)
+    secret = re.search(r"secret = Convert\.ToHexString\(RandomNumberGenerator\.GetBytes\((\d+)\)\)", squash(engine))
+    key = re.search(r'NewKey\(\) => "[^"]*" \+ Convert\.ToHexString\(RandomNumberGenerator\.GetBytes\((\d+)\)\)', squash(settings))
+    jwt_mapping = re.search(r'AuthenticationHeaderValue\("Bearer", admin \? AdminToken\.Create\(secret\) : active\.ApiKey\)', squash(engine))
+    admin_routes = []
+    for path in sorted((ROOT / "src" / "DeepSeekDesktop.Gateway").glob("*.cs")):
+        admin_routes += [s for s in re.findall(r'"(/admin[^"]*)"', path.read_text(encoding="utf-8-sig"))]
+    return {
+        "corsOrigins": [v.strip() for v in cors.group(1).split(",") if v.strip()] if cors else ["not found"],
+        "adminPasswordHash": password.group(1) if password else "",
+        "adminSecretBytes": int(secret.group(1)) if secret else 0,
+        "apiKeyBytes": int(key.group(1)) if key else 0,
+        "gatewayAdminRoutes": admin_routes,
+        "adminFlagSelectsJwt": jwt_mapping is not None,
+    }
+
+
+# --------------------------------------------------------------------------- update facts
+
+def update_guards() -> dict:
+    package = read("src/DeepSeekDesktop.Core/UpdatePackage.cs")
+    service = read("src/DeepSeekDesktop/UpdateService.cs")
+    updater = read("src/DeepSeekDesktop.Updater/Program.cs")
+    storage = read("src/DeepSeekDesktop/PrivateStorage.cs")
+    engine = read("src/DeepSeekDesktop/EngineHost.cs")
+    within = squash(member_body(package, r"\bbool Within\(", "Within"))
+    validate = squash(member_body(package, r"\bvoid ValidateInstall\(", "ValidateInstall"))
+    rejected = re.search(r"if \((.*)\) throw new IOException\(", validate)
+    condition = rejected.group(1) if rejected else ""
+    install = squash(member_body(package, r"\bTask InstallAsync\(", "InstallAsync"))
+    prepare = squash(member_body(service, r"\bTask<string> PrepareAsync\(", "PrepareAsync"))
+    has = lambda pattern, text: re.search(pattern, text) is not None
+    first = lambda a, b, text: has(a, text) and has(b, text) and re.search(a, text).start() < re.search(b, text).start()
+    root_name = lambda pattern, text: (re.search(pattern, squash(text)) or [None, ""])[1]
+    return {
+        "withinAppendsSeparator": has(r"Path\.GetFullPath\(child\)\.StartsWith\(Path\.TrimEndingDirectorySeparator\(Path\.GetFullPath\(parent\)\) \+ Path\.DirectorySeparatorChar", within),
+        "withinIgnoresCase": has(r"StringComparison\.OrdinalIgnoreCase", within),
+        "rejectsRoot": has(r"Path\.GetPathRoot\(target\) == Path\.TrimEndingDirectorySeparator\(target\)", condition),
+        "rejectsGit": has(r'Directory\.Exists\(Path\.Combine\(target, "\.git"\)\)', condition) and has(r'File\.Exists\(Path\.Combine\(target, "\.git"\)\)', condition),
+        "requiresExecutable": has(r"!File\.Exists\(Path\.Combine\(target, Executable\)\)", condition),
+        "rejectsSame": has(r"target\.Equals\(session, StringComparison\.OrdinalIgnoreCase\)", condition),
+        "rejectsTargetInSession": has(r"\bWithin\(target, session\)", condition),
+        "rejectsSessionInTarget": has(r"\bWithin\(session, target\)", condition),
+        "refusesLinks": has(r"NoLinks\(target\); NoLinks\(session\);", validate),
+        "rejectsDataInInstall": has(r"if \(UpdatePackage\.Within\(PrivateStorage\.Root, install\) \|\|", prepare),
+        "rejectsDataIsInstall": has(r"Path\.GetFullPath\(PrivateStorage\.Root\)\.Equals\(install, StringComparison\.OrdinalIgnoreCase\)\) throw new IOException\(", prepare),
+        "installValidatesFirst": install.startswith("TimeSpan effectiveRetry") and first(r"ValidateInstall\(target, Path\.GetDirectoryName\(staged\)!\);", r"File\.|Directory\.", install),
+        "updaterValidatesFirst": first(r"UpdatePackage\.ValidateInstall\(plan\.InstallDirectory, plan\.SessionDirectory\);", r"UpdatePackage\.InstallAsync\(", squash(updater)),
+        "settingsFile": root_name(r'SettingsPath => Path\.Combine\(Root, "([^"]+)"\)', storage),
+        "updatesDir": root_name(r'Cache => Path\.Combine\(PrivateStorage\.Root, "([^"]+)"\)', service),
+        "runtimeDir": root_name(r'runDirectory = Path\.Combine\(PrivateStorage\.Root, "([^"]+)", Guid\.NewGuid\(\)\.ToString\("N"\)\)', engine),
+        "sessionUnderData": has(r'string session = Path\.Combine\(Cache, Guid\.NewGuid\(\)\.ToString\("N"\)\);', prepare),
+        "runtimeUnderData": has(r'runDirectory = Path\.Combine\(PrivateStorage\.Root, "[^"]+", Guid\.NewGuid\(\)\.ToString\("N"\)\)', squash(engine)),
+    }
+
+
+def expand_alternatives(alternatives: str) -> list[str]:
+    names = []
+    for alt in alternatives.split("|"):
+        m = re.fullmatch(r"([A-Za-z]+)(?:\[([^\]]+)\])?", alt)
+        if not m:
+            raise ExtractionError(f"unsupported device-name pattern `{alt}`")
+        prefix, cls = m.group(1), m.group(2)
+        if cls is None:
+            names.append(prefix.upper())
+            continue
+        chars, i = [], 0
+        while i < len(cls):
+            if i + 2 < len(cls) and cls[i + 1] == "-":
+                chars += [chr(c) for c in range(ord(cls[i]), ord(cls[i + 2]) + 1)]
+                i += 3
+            else:
+                chars.append(cls[i])
+                i += 1
+        names += [prefix.upper() + c for c in chars]
+    return names
+
+
+def zip_rules() -> dict:
+    body = member_body(read("src/DeepSeekDesktop.Core/UpdatePackage.cs"), r"\bvoid ExtractVerified\(", "ExtractVerified")
+    flat = squash(body)
+    loop = re.search(r"foreach \(string part in relative\.Split\('/'\)\) if \((.*?)\) throw new InvalidDataException", flat)
+    checks = loop.group(1) if loop else ""
+    chars = re.search(r'c < (\d+) \|\| "((?:[^"\\]|\\.)*)"\.Contains\(c\)', checks)
+    reserved = re.search(r'Regex\.IsMatch\(part, @"\^\(([^)]*)\)\(\\\.\|\$\)"', checks)
+    return {
+        "forbidden": list(csharp_string(chars.group(2))) if chars else [],
+        "controlBelow": int(chars.group(1)) if chars else 0,
+        "reserved": expand_alternatives(reserved.group(1)) if reserved else [],
+        "rejectsEmpty": "part.Length == 0" in checks,
+        "rejectsDotNames": 'part is "." or ".."' in checks,
+        "rejectsTrailingDot": "part.EndsWith('.')" in checks,
+        "rejectsTrailingSpace": "part.EndsWith(' ')" in checks,
+        "normalizesBackslash": "string name = entry.FullName.Replace('\\\\', '/');" in flat,
+    }
+
+
+# --------------------------------------------------------------------------- Lean output
+
+def lean_string(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+
+def lean_char(value: str) -> str:
+    return "'" + {"\\": "\\\\", "'": "\\'", '"': '"'}.get(value, value) + "'"
+
+
+def lean_list(items, render=lean_string, indent="") -> str:
+    return "[" + ", ".join(render(i) for i in items) + "]"
+
+
+def lean_bool(value: bool) -> str:
+    return "true" if value else "false"
+
+
+def generate() -> str:
+    comps = projects()
+    lines = [
+        "-- Generated by verification/extract_architecture.py from the .csproj files and C# sources.",
+        "-- Do not edit: run `python verification/extract_architecture.py` after changing the code.",
+        "import EveProxy.Architecture.Model",
+        "import EveProxy.Security.Model",
+        "import EveProxy.Update.Guards",
+        "import EveProxy.Update.Zip",
+        "",
+        "namespace EveProxy.Extracted",
+        "open EveProxy.Architecture EveProxy.Security EveProxy.Update",
+        "",
+        "def architecture : Architecture := [",
+    ]
+    for i, c in enumerate(comps):
+        version = "none" if c["version"] is None else f"some {lean_string(c['version'])}"
+        lines += [
+            f"  {{ name := {lean_string(c['name'])}, role := .{c['role']},",
+            f"    windowsOnly := {lean_bool(c['windowsOnly'])}, usesUi := {lean_bool(c['usesUi'])}, hostsHttp := {lean_bool(c['hostsHttp'])},",
+            f"    packages := {lean_list(c['packages'])},",
+            f"    references := {lean_list(c['references'])},",
+            f"    linkedSources := {lean_list(c['linkedSources'])},",
+            f"    version := {version} }}" + ("," if i < len(comps) - 1 else ""),
+        ]
+    lines.append("]")
+    lines += ["", "def listeners : List ListenerSite := ["]
+    sites = listeners()
+    for i, s in enumerate(sites):
+        address = ".loopback" if s["address"] == "loopback" else f".other {lean_string(s['address'])}"
+        lines.append(f"  {{ file := {lean_string(s['file'])}, api := {lean_string(s['api'])}, address := {address} }}" + ("," if i < len(sites) - 1 else ""))
+    lines.append("]")
+    order = admission()
+    lines += ["", "def admission : List (Check × Nat) := " + lean_list(order, lambda p: f"(.{p[0]}, {p[1]})")]
+    lines += ["", "def gatewayHandlers : List GatewayHandler := ["]
+    handlers = gateway_handlers()
+    for i, h in enumerate(handlers):
+        lines.append(f"  {{ gateway := {lean_string(h['gateway'])}, guardedFirst := {lean_bool(h['guardedFirst'])}, "
+                     f"checksLocalKey := {lean_bool(h['checksLocalKey'])}, checksReady := {lean_bool(h['checksReady'])} }}" + ("," if i < len(handlers) - 1 else ""))
+    lines.append("]")
+    lines += ["", "def engineRequests : List EngineRequest := ["]
+    requests = engine_requests()
+    for i, r in enumerate(requests):
+        lines.append(f"  {{ paths := {lean_list(r['paths'])}, credential := .{r['credential']} }}" + ("," if i < len(requests) - 1 else ""))
+    lines.append("]")
+    e = engine_config()
+    lines += ["", "def engineConfig : EngineConfigFacts where",
+              f"  corsOrigins := {lean_list(e['corsOrigins'])}",
+              f"  adminPasswordHash := {lean_string(e['adminPasswordHash'])}",
+              f"  adminSecretBytes := {e['adminSecretBytes']}",
+              f"  apiKeyBytes := {e['apiKeyBytes']}",
+              f"  gatewayAdminRoutes := {lean_list(e['gatewayAdminRoutes'])}",
+              f"  adminFlagSelectsJwt := {lean_bool(e['adminFlagSelectsJwt'])}"]
+    g = update_guards()
+    lines += ["", "def updateGuards : UpdateGuards where"]
+    for key, value in g.items():
+        lines.append(f"  {key} := {lean_string(value) if isinstance(value, str) else lean_bool(value)}")
+    z = zip_rules()
+    lines += ["", "def zipRules : Zip.ZipRules where",
+              f"  forbidden := {lean_list(z['forbidden'], lean_char)}",
+              f"  controlBelow := {z['controlBelow']}",
+              f"  reserved := {lean_list(z['reserved'])}",
+              f"  rejectsEmpty := {lean_bool(z['rejectsEmpty'])}",
+              f"  rejectsDotNames := {lean_bool(z['rejectsDotNames'])}",
+              f"  rejectsTrailingDot := {lean_bool(z['rejectsTrailingDot'])}",
+              f"  rejectsTrailingSpace := {lean_bool(z['rejectsTrailingSpace'])}",
+              f"  normalizesBackslash := {lean_bool(z['normalizesBackslash'])}",
+              "", "end EveProxy.Extracted", ""]
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--check", action="store_true", help="fail if the committed facts differ from the code")
+    args = parser.parse_args()
+    try:
+        content = generate()
+    except ExtractionError as error:
+        print(f"FAIL: architecture extraction: {error}", file=sys.stderr)
+        return 1
+    current = OUTPUT.read_text(encoding="utf-8") if OUTPUT.exists() else ""
+    if args.check:
+        if current != content:
+            print("FAIL: verification/lean/EveProxy/Extracted.lean is stale; run python verification/extract_architecture.py", file=sys.stderr)
+            return 1
+        print("PASS: extracted architecture facts match the code")
+        return 0
+    if current != content:
+        OUTPUT.write_text(content, encoding="utf-8", newline="\n")
+        print(f"Updated {OUTPUT.relative_to(ROOT).as_posix()}")
+    else:
+        print("Extracted architecture facts are up to date")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
