@@ -93,6 +93,31 @@ try
     await UpdatePackage.InstallAsync(transientStage, install, Path.Combine(session, "backup-transient"), () => { transientRestarted = true; return Task.CompletedTask; });
     await releaseLockTask;
     Check(transientRestarted && File.ReadAllText(Path.Combine(install, UpdatePackage.Executable)) == "recovered-after-transient-lock" && !Directory.EnumerateFiles(install, "*.update-*").Any(), "Transient post-exit or antivirus file locks must be retried to completion without leaving temporary files.");
+    string readOnlyTarget = Path.Combine(install, "readonly.txt");
+    File.WriteAllText(readOnlyTarget, "old-readonly");
+    File.SetAttributes(readOnlyTarget, FileAttributes.ReadOnly);
+    try
+    {
+        string roStage = Path.Combine(session, "ro-stage"); Directory.CreateDirectory(roStage);
+        File.WriteAllText(Path.Combine(roStage, "readonly.txt"), "new-readonly");
+        var sw = Stopwatch.StartNew();
+        string roError = "";
+        try { await UpdatePackage.InstallAsync(roStage, install, Path.Combine(session, "backup-ro"), () => throw new Exception("Must not restart")); }
+        catch (IOException ex) { roError = ex.Message; }
+        sw.Stop();
+        Check(roError.Length > 0 && !roError.Contains("占用", StringComparison.Ordinal) && sw.Elapsed < TimeSpan.FromSeconds(2) && File.ReadAllText(readOnlyTarget) == "old-readonly", "Permanent non-lock errors such as read-only targets must fail immediately without waiting out the lock retry window or blaming Explorer/antivirus.");
+    }
+    finally
+    {
+        File.SetAttributes(readOnlyTarget, FileAttributes.Normal);
+        File.Delete(readOnlyTarget);
+    }
+    string staleTemp = Path.Combine(install, "DeepSeekDesktop.exe.update-0123456789abcdef0123456789abcdef");
+    string userDraft = Path.Combine(install, "notes.update-draft.txt");
+    File.WriteAllText(staleTemp, "stale-temp");
+    File.WriteAllText(userDraft, "keep-user-draft");
+    UpdatePackage.CleanStaleTemporaries(install);
+    Check(!File.Exists(staleTemp) && File.Exists(userDraft), "CleanStaleTemporaries must remove leftover .update-<32hex> files without touching unrelated user files.");
     Directory.CreateDirectory(Path.Combine(install, ".git"));
     Reject(() => UpdatePackage.ValidateInstall(install, session), "Self-update must refuse a Git workspace."); Directory.Delete(Path.Combine(install, ".git"));
     Reject(() => UpdatePackage.ValidateInstall(install, Path.Combine(install, "cache")), "The update cache must stay outside the installation.");
@@ -117,8 +142,18 @@ try
     File.Copy(Path.Combine(liveStage, "DeepSeekDesktop.UpdateChecks.exe"), Path.Combine(liveStage, UpdatePackage.Executable));
     File.WriteAllText(Path.Combine(liveInstall, UpdatePackage.Executable), "old-fixture");
     using var parent = Process.Start(new ProcessStartInfo("cmd.exe", "/c ping -n 30 127.0.0.1 >nul") { UseShellExecute = false, CreateNoWindow = true })!;
-    var plan = new UpdatePlan(parent.Id, parent.StartTime.ToUniversalTime().Ticks, liveInstall, liveSession, "0.4.0", false);
-    string planFile = Path.Combine(liveSession, "plan.json"); File.WriteAllText(planFile, JsonSerializer.Serialize(plan, UpdatePlanJsonContext.Default.UpdatePlan));
+    // Feed a frozen v0.4.0–v1.0.0 wire-format JSON payload so any breaking change to UpdatePlan's contract is caught.
+    string planFile = Path.Combine(liveSession, "plan.json");
+    string frozenWireJson =
+        "{" +
+        $"\"ParentId\":{parent.Id}," +
+        $"\"ParentStarted\":{parent.StartTime.ToUniversalTime().Ticks}," +
+        $"\"InstallDirectory\":{JsonSerializer.Serialize(liveInstall)}," +
+        $"\"SessionDirectory\":{JsonSerializer.Serialize(liveSession)}," +
+        "\"Version\":\"0.4.0\"," +
+        "\"ResumeService\":false" +
+        "}";
+    File.WriteAllText(planFile, frozenWireJson);
     var helperInfo = new ProcessStartInfo(Path.Combine(liveSession, UpdatePackage.Updater)) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = liveSession };
     helperInfo.ArgumentList.Add(planFile);
     using var helper = Process.Start(helperInfo)!;

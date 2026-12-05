@@ -19,8 +19,6 @@ internal static class UpdateService
         UpdatePackage.ValidateInstall(install, session);
         if (UpdatePackage.Within(PrivateStorage.Root, install) || Path.GetFullPath(PrivateStorage.Root).Equals(install, StringComparison.OrdinalIgnoreCase))
             throw new IOException("用户数据目录不能位于软件目录内，请先迁移数据再更新。");
-        string helper = Path.Combine(install, UpdatePackage.Updater);
-        if (!File.Exists(helper)) throw new IOException("当前程序缺少更新组件，请先手动安装包含更新组件的完整版本。");
         PrivateStorage.SecureDirectory(Cache); PrivateStorage.SecureDirectory(session);
         try
         {
@@ -39,7 +37,8 @@ internal static class UpdateService
             }, cancellation);
             cancellation.ThrowIfCancellationRequested();
             string stagedHelper = Path.Combine(session, "staged", UpdatePackage.Updater);
-            File.Copy(File.Exists(stagedHelper) ? stagedHelper : helper, Path.Combine(session, UpdatePackage.Updater), true);
+            if (!File.Exists(stagedHelper)) throw new InvalidDataException("更新包缺少更新组件。");
+            File.Copy(stagedHelper, Path.Combine(session, UpdatePackage.Updater), true);
             using var process = Process.GetCurrentProcess();
             var plan = new UpdatePlan(process.Id, process.StartTime.ToUniversalTime().Ticks, install, session, release.Version.ToString(), resumeService());
             File.WriteAllText(Path.Combine(session, "plan.json"), JsonSerializer.Serialize(plan, UpdatePlanJsonContext.Default.UpdatePlan));
@@ -96,6 +95,9 @@ internal static class UpdateService
 
     public static void CleanCompleted()
     {
+        string install = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+        if (File.Exists(Path.Combine(install, UpdatePackage.Executable)))
+            UpdatePackage.CleanStaleTemporaries(install);
         if (!Directory.Exists(Cache)) return;
         UpdatePackage.NoLinks(Cache);
         foreach (string session in Directory.EnumerateDirectories(Cache))

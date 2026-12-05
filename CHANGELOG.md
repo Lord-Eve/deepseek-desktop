@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- 修复软件内更新在主进程刚退出时因系统映像句柄释放、资源管理器选中预览或 Windows Defender 实时扫描导致替换 `DeepSeekDesktop.exe` 报瞬时占用错误并立即回滚的问题：`UpdatePackage.InstallAsync` 增加最长 10 秒退避重试与残留 `.update-*` 临时文件清理。
-- 软件内更新完成 SHA-256 校验与解压后，优先使用新包内的 `DeepSeekDesktop.Updater.exe` 执行替换；`--update-session` 重启时增加单实例互斥锁等待且不弹重复运行提示框；更新失败弹窗与 `failed` 记录补充具体原因说明。
+- 修复软件内更新在主进程退出瞬间因系统映像句柄释放、资源管理器选中预览或安全软件实时扫描导致替换 `DeepSeekDesktop.exe` 失败的问题：`UpdatePackage.InstallAsync` 将源文件单次复制到临时文件后，仅对 `File.Move` 的共享/锁定占用执行最长 10 秒退避重试（回滚阶段最长 15 秒）；只读属性、磁盘空间不足等永久性 I/O 错误直接快速失败且不误报占用；应用正常启动与下次安装前自动清理残留的 `.update-<32位hex>` 临时文件。
+- 新包通过 SHA-256 与版本校验后直接使用 `staged/DeepSeekDesktop.Updater.exe` 执行替换，不再因旧安装目录缺少更新组件而阻断下载；`--update-session` 重启时等待单实例互斥锁释放且不弹冲突提示；失败弹窗与 `failed` 记录补充具体原因。
+- 升级提示：从 `1.0.0` 及更早版本发起软件内更新时，仍由旧版程序调用其自带的无重试 `Updater.exe`；若遇到 `DeepSeekDesktop.exe` 瞬时占用触发回滚，关闭资源管理器后重试一次，或手动将发布包解压覆盖一次安装目录即可，此后版本的软件内更新均自动启用上述重试流程。
 
 ## 1.0.0 — 2026-12-05
 
