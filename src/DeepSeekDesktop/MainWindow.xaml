@@ -208,7 +208,8 @@
           <TabControl x:Name="Pages" Grid.Row="1" Background="Transparent" BorderThickness="0" SelectedIndex="0">
             <TabControl.Template>
               <ControlTemplate TargetType="TabControl">
-                <ContentPresenter ContentSource="SelectedContent" />
+                <!-- The part name lets UI Automation (screen readers) reach the selected page's content. -->
+                <ContentPresenter x:Name="PART_SelectedContentHost" ContentSource="SelectedContent" />
               </ControlTemplate>
             </TabControl.Template>
 

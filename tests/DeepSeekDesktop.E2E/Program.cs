@@ -58,6 +58,7 @@ internal static class Scenarios
         h.Check(frame.Left >= screen.Left - 16 && frame.Top >= screen.Top - 16 && frame.Right <= screen.Right + 16 && frame.Bottom <= screen.Bottom + 16,
             $"The window {frame} must fit the screen {screen}.");
         h.Check(h.TextOf(window, "VersionLabel") == "v" + h.Version, "The title bar must show the version of the running executable.");
+        h.WaitFor(() => Harness.Find(window, "ProviderBox"), "the page content to be reachable through UI Automation, as screen readers need it");
         h.WaitUntil(() => h.TextOf(window, "ServiceStatus") == "已停止", "the stopped status");
         h.Check(h.TextOf(window, "ServiceDetail") == "服务已停止，账号和连接设置可修改。", "The stopped service must say that settings can be changed.");
         h.Check(h.TextOf(window, "AccountSummary") == "DeepSeek · 0 个账号 · 0 个启用", "A first run must start on DeepSeek without accounts.");

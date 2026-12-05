@@ -190,19 +190,18 @@ internal sealed class Harness(string app, bool clipboard, string artifacts) : ID
     public void CheckAccessibleNames(Window window, string context)
     {
         var missing = new List<string>();
+        foreach (string own in new[] { "SidebarUpdateButton", "ThemeToggleButton" })
+            if (Find(window, own) is { } button && IsShown(button) && string.IsNullOrWhiteSpace(button.Properties.Name.ValueOrDefault)) missing.Add(own);
         void Walk(AutomationElement element, int depth)
         {
             foreach (var child in element.FindAllChildren())
             {
                 var type = child.Properties.ControlType.ValueOrDefault;
                 string id = child.Properties.AutomationId.ValueOrDefault ?? "";
-                if (id.StartsWith("PART_", StringComparison.Ordinal) || type == ControlType.ScrollBar || type == ControlType.TitleBar) continue;
-                if (id == "WindowTitleBar")
-                {
-                    foreach (string own in new[] { "SidebarUpdateButton", "ThemeToggleButton" })
-                        if (Find(child, own) is { } button && IsShown(button) && string.IsNullOrWhiteSpace(button.Properties.Name.ValueOrDefault)) missing.Add(own);
-                    continue;
-                }
+                string className = child.Properties.ClassName.ValueOrDefault ?? "";
+                // Template parts, scroll bars and WPF-UI's title bar chrome (its own buttons are checked above).
+                if (id.StartsWith("PART_", StringComparison.Ordinal) || id == "WindowTitleBar" || className.StartsWith("TitleBar", StringComparison.Ordinal)
+                    || type == ControlType.ScrollBar || type == ControlType.TitleBar) continue;
                 bool interactive = type is ControlType.Button or ControlType.CheckBox or ControlType.RadioButton or ControlType.Edit or ControlType.ComboBox or ControlType.ListItem or ControlType.Hyperlink
                     || child.Patterns.ExpandCollapse.IsSupported;
                 if (interactive && string.IsNullOrWhiteSpace(child.Properties.Name.ValueOrDefault))
@@ -322,6 +321,9 @@ internal sealed class Harness(string app, bool clipboard, string artifacts) : ID
                 }
                 Dump(Current, 0);
                 File.WriteAllText(Path.Combine(artifacts, $"{stamp}-{reason}-tree.txt"), tree.ToString(), new UTF8Encoding(false));
+                // Also in the log, where CI failures are read.
+                Console.Error.WriteLine("UI Automation tree at the failure:");
+                foreach (string line in tree.ToString().Split('\n').Take(400)) Console.Error.WriteLine(line.TrimEnd('\r'));
             }
         }
         catch (Exception ex) { Console.Error.WriteLine("Could not save failure evidence: " + ex.Message); }
