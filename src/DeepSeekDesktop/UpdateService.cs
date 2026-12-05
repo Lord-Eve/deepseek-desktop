@@ -41,7 +41,7 @@ internal static class UpdateService
             File.Copy(helper, Path.Combine(session, UpdatePackage.Updater));
             using var process = Process.GetCurrentProcess();
             var plan = new UpdatePlan(process.Id, process.StartTime.ToUniversalTime().Ticks, install, session, release.Version.ToString(), resumeService());
-            File.WriteAllText(Path.Combine(session, "plan.json"), JsonSerializer.Serialize(plan));
+            File.WriteAllText(Path.Combine(session, "plan.json"), JsonSerializer.Serialize(plan, UpdatePlanJsonContext.Default.UpdatePlan));
             return session;
         }
         catch { try { Directory.Delete(session, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } throw; }
@@ -68,8 +68,8 @@ internal static class UpdateService
         catch (OperationCanceledException) when (stalled && !cancellation.IsCancellationRequested)
         {
             throw new TimeoutException($"下载已有 {StallLimit.TotalSeconds:0} 秒没有收到数据，已停止。" + (proxyUrl.Length == 0
-                ? "使用 Clash 等透明代理时，可在“连接设置”填写其 HTTP 代理端口（例如 http://127.0.0.1:7897）后重试。"
-                : "请检查“连接设置”中的代理是否可用后重试。"));
+                ? "使用 Clash 等透明代理时，可在“设置与更新”填写其 HTTP 代理端口（例如 http://127.0.0.1:7897）后重试。"
+                : "请检查“设置与更新”中的代理是否可用后重试。"));
         }
     }
 
@@ -86,7 +86,7 @@ internal static class UpdateService
         string session = Path.GetFullPath(args[1]);
         if (!string.Equals(Path.GetDirectoryName(session), Path.GetFullPath(Cache), StringComparison.OrdinalIgnoreCase) || !Guid.TryParseExact(Path.GetFileName(session), "N", out _)) throw new IOException("更新重启参数无效。");
         UpdatePackage.NoLinks(session);
-        var plan = JsonSerializer.Deserialize<UpdatePlan>(File.ReadAllText(Path.Combine(session, "plan.json"))) ?? throw new IOException("更新重启信息缺失。");
+        var plan = JsonSerializer.Deserialize(File.ReadAllText(Path.Combine(session, "plan.json")), UpdatePlanJsonContext.Default.UpdatePlan) ?? throw new IOException("更新重启信息缺失。");
         if (!string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(plan.InstallDirectory)), Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), StringComparison.OrdinalIgnoreCase) || plan.Version != App.Version)
             throw new IOException("更新重启版本不匹配。");
         File.WriteAllText(Path.Combine(session, "ready"), App.Version);

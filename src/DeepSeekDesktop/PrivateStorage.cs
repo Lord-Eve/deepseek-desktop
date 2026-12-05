@@ -33,7 +33,7 @@ internal static class PrivateStorage
         SecureDirectory(Root);
         if (!File.Exists(SettingsPath)) return new Settings();
         var clear = Protect(File.ReadAllBytes(SettingsPath), false);
-        try { return JsonSerializer.Deserialize<Settings>(clear) ?? throw new IOException("设置文件为空。"); }
+        try { return JsonSerializer.Deserialize(clear, SettingsJsonContext.Default.Settings) ?? throw new IOException("设置文件为空。"); }
         finally { CryptographicOperations.ZeroMemory(clear); }
     }
 
@@ -41,7 +41,7 @@ internal static class PrivateStorage
     {
         value.Validate(false);
         SecureDirectory(Root);
-        var clear = JsonSerializer.SerializeToUtf8Bytes(value);
+        var clear = JsonSerializer.SerializeToUtf8Bytes(value, SettingsJsonContext.Default.Settings);
         try
         {
             var encrypted = Protect(clear, true);

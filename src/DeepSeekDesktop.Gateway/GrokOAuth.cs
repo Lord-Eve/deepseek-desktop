@@ -1,11 +1,5 @@
-using System.Net;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.Logging;
 
 namespace DeepSeekDesktop.Gateway;
 
@@ -36,8 +30,7 @@ public sealed class GrokOAuth(HttpClient http, int callbackPort = 56121)
     private const string Discovery = "https://auth.x.ai/.well-known/openid-configuration";
     private string? tokenEndpoint;
     private string Redirect => $"http://127.0.0.1:{callbackPort}/callback";
-    private static string Base64Url(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-    public static string Challenge(string verifier) => Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
+    public static string Challenge(string verifier) => LoopbackOAuth.Challenge(verifier);
     private static string Endpoint(JsonElement json, string key)
     {
         if (!json.TryGetProperty(key, out var value) || !Uri.TryCreate(value.GetString(), UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.Host != "auth.x.ai" || uri.UserInfo.Length > 0 || !uri.IsDefaultPort) throw new UpstreamException(502, "Grok OAuth 返回了不受信任的认证端点。");
@@ -50,12 +43,12 @@ public sealed class GrokOAuth(HttpClient http, int callbackPort = 56121)
         using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellation));
         string authorize = Endpoint(document.RootElement, "authorization_endpoint");
         tokenEndpoint = Endpoint(document.RootElement, "token_endpoint");
-        string state = Base64Url(RandomNumberGenerator.GetBytes(32)), verifier = Base64Url(RandomNumberGenerator.GetBytes(32));
+        string state = LoopbackOAuth.Base64Url(RandomNumberGenerator.GetBytes(32)), verifier = LoopbackOAuth.Base64Url(RandomNumberGenerator.GetBytes(32));
         var parameters = new Dictionary<string, string>
         {
             ["response_type"] = "code", ["client_id"] = ClientId, ["redirect_uri"] = Redirect,
             ["scope"] = "openid profile email offline_access grok-cli:access api:access", ["state"] = state,
-            ["nonce"] = Base64Url(RandomNumberGenerator.GetBytes(16)), ["code_challenge"] = Challenge(verifier), ["code_challenge_method"] = "S256"
+            ["nonce"] = LoopbackOAuth.Base64Url(RandomNumberGenerator.GetBytes(16)), ["code_challenge"] = Challenge(verifier), ["code_challenge_method"] = "S256"
         };
         return new(new Uri(authorize + "?" + string.Join('&', parameters.Select(p => Uri.EscapeDataString(p.Key) + "=" + Uri.EscapeDataString(p.Value)))), state, verifier);
     }
@@ -92,25 +85,22 @@ public sealed class GrokOAuth(HttpClient http, int callbackPort = 56121)
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation); timeout.CancelAfter(TimeSpan.FromMinutes(5));
         var attempt = await AuthorizeAsync(timeout.Token);
         using var input = new GrokLoginInput(timeout.Token);
-        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [], ContentRootPath = AppContext.BaseDirectory });
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options => { options.Listen(IPAddress.Loopback, callbackPort); options.AddServerHeader = false; options.Limits.MaxRequestBodySize = 0; });
-        await using var app = builder.Build();
-        app.Run(async context =>
-        {
-            context.Response.Headers.CacheControl = "no-store";
-            context.Response.Headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
-            var supplied = Encoding.UTF8.GetBytes(context.Request.Query["state"].ToString()); var expected = Encoding.UTF8.GetBytes(attempt.State);
-            if (context.Request.Method != "GET" || context.Request.Path != "/callback" || supplied.Length != expected.Length || !CryptographicOperations.FixedTimeEquals(supplied, expected)) { context.Response.StatusCode = 400; await context.Response.WriteAsync("Invalid authorization callback."); return; }
-            if (context.Request.Query.ContainsKey("error")) input.Reject();
-            else if (input.SubmitCode(context.Request.Query["code"].ToString())) { }
-            else { context.Response.StatusCode = 400; await context.Response.WriteAsync("Missing authorization code."); return; }
-            context.Response.ContentType = "text/plain; charset=utf-8";
-            await context.Response.WriteAsync("登录回调已收到，请返回桌面程序。此页面可关闭。");
-        });
         // Bind before opening the browser; a busy Cherry callback port fails without consuming a code.
-        await app.StartAsync(timeout.Token);
-        try { codeReady?.Invoke(input); await openBrowser(attempt.Url); string code = await input.Code.WaitAsync(timeout.Token); return await ExchangeAsync(code, attempt.Verifier, timeout.Token); }
-        finally { using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3)); await app.StopAsync(stop.Token); }
+        return await LoopbackOAuth.RunCallbackServerAsync(
+            callbackPort,
+            "/callback",
+            attempt.State,
+            "Invalid authorization callback.",
+            "登录回调已收到，请返回桌面程序。此页面可关闭。",
+            input.Reject,
+            input.SubmitCode,
+            async _ =>
+            {
+                codeReady?.Invoke(input);
+                await openBrowser(attempt.Url);
+                string code = await input.Code.WaitAsync(timeout.Token);
+                return await ExchangeAsync(code, attempt.Verifier, timeout.Token);
+            },
+            timeout.Token);
     }
 }

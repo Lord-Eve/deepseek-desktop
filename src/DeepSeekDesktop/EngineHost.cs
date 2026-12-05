@@ -30,11 +30,8 @@ internal sealed class EngineHost : IDisposable
     private string? runDirectory;
     private string secret = "";
     private Settings? active;
-    private QingyanGateway? qingyan;
-    private GrokGateway? grok;
-    private BuddyGateway? buddy;
-    private DeepAiGateway? deepAi;
-    public bool IsRunning => deepAi?.IsRunning == true || buddy?.IsRunning == true || grok?.IsRunning == true || qingyan?.IsRunning == true || spawned && process is { HasExited: false };
+    private ILocalGateway? gateway;
+    public bool IsRunning => gateway?.IsRunning == true || spawned && process is { HasExited: false };
     public bool IsReady { get; private set; }
     public string? BaseUrl => active?.BaseUrl;
     public event Action<string>? Log;
@@ -50,33 +47,12 @@ internal sealed class EngineHost : IDisposable
             if (IsRunning) throw new InvalidOperationException("服务已在运行。");
             await CleanupAsync();
             settings.Validate();
-            if (settings.Provider == Providers.DeepAi)
+            if (settings.Provider != Providers.DeepSeek)
             {
-                active = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(settings))!;
+                active = settings.Clone();
                 starting = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-                deepAi = new DeepAiGateway(active, line => Log?.Invoke(line));
-                await deepAi.StartAsync(starting.Token); IsReady = true; return;
-            }
-            if (settings.Provider is Providers.CodeBuddy or Providers.WorkBuddy)
-            {
-                active = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(settings))!;
-                starting = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-                buddy = new BuddyGateway(active, (id, tokens) => BuddyTokensChanged?.Invoke(id, tokens), line => Log?.Invoke(line));
-                await buddy.StartAsync(starting.Token); IsReady = true; return;
-            }
-            if (settings.Provider == Providers.Grok)
-            {
-                active = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(settings))!;
-                starting = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-                grok = new GrokGateway(active, (id, tokens) => GrokTokensChanged?.Invoke(id, tokens), line => Log?.Invoke(line));
-                await grok.StartAsync(starting.Token); IsReady = true; return;
-            }
-            if (settings.Provider == Providers.Qingyan)
-            {
-                active = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(settings))!;
-                starting = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-                qingyan = new QingyanGateway(active, (old, next) => RefreshTokenChanged?.Invoke(old, next), line => Log?.Invoke(line));
-                await qingyan.StartAsync(starting.Token);
+                gateway = CreateGateway(active);
+                await gateway.StartAsync(starting.Token);
                 IsReady = true;
                 return;
             }
@@ -88,7 +64,7 @@ internal sealed class EngineHost : IDisposable
             var listener = new TcpListener(IPAddress.Loopback, settings.Port);
             try { listener.Start(); } catch (SocketException) { throw new IOException($"端口 {settings.Port} 已被占用，请在设置中换一个端口。"); }
             finally { listener.Stop(); }
-            active = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(settings))!;
+            active = settings.Clone();
             secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
             starting = new CancellationTokenSource(TimeSpan.FromMinutes(3));
             runDirectory = Path.Combine(PrivateStorage.Root, "runtime", Guid.NewGuid().ToString("N"));
@@ -140,13 +116,19 @@ internal sealed class EngineHost : IDisposable
         try { await CleanupAsync(); } finally { gate.Release(); }
     }
 
+    private ILocalGateway CreateGateway(Settings current) => current.Provider switch
+    {
+        Providers.DeepAi => new DeepAiGateway(current, line => Log?.Invoke(line)),
+        Providers.CodeBuddy or Providers.WorkBuddy => new BuddyGateway(current, (id, tokens) => BuddyTokensChanged?.Invoke(id, tokens), line => Log?.Invoke(line)),
+        Providers.Grok => new GrokGateway(current, (id, tokens) => GrokTokensChanged?.Invoke(id, tokens), line => Log?.Invoke(line)),
+        Providers.Qingyan => new QingyanGateway(current, (old, next) => RefreshTokenChanged?.Invoke(old, next), line => Log?.Invoke(line)),
+        _ => throw new ArgumentException("不支持的本地网关平台。")
+    };
+
     private async Task CleanupAsync()
     {
         IsReady = false;
-        if (deepAi != null) { await deepAi.DisposeAsync(); deepAi = null; }
-        if (buddy != null) { await buddy.DisposeAsync(); buddy = null; }
-        if (grok != null) { await grok.DisposeAsync(); grok = null; }
-        if (qingyan != null) { await qingyan.DisposeAsync(); qingyan = null; }
+        if (gateway != null) { await gateway.DisposeAsync(); gateway = null; }
         if (process != null)
         {
             try
@@ -195,10 +177,7 @@ internal sealed class EngineHost : IDisposable
     public async Task<JsonElement> AdminAsync(string resource)
     {
         if (resource is not ("stats" or "status")) throw new ArgumentException("不支持的状态资源。");
-        if (deepAi != null) return deepAi.Status(resource);
-        if (buddy != null) return buddy.Status(resource);
-        if (grok != null) return grok.Status(resource);
-        if (qingyan != null) return qingyan.Status(resource);
+        if (gateway != null) return gateway.Status(resource);
         using var request = Request(HttpMethod.Get, "/admin/api/" + resource, true);
         using var response = await http.SendAsync(request);
         response.EnsureSuccessStatusCode();

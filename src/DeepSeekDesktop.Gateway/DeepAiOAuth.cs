@@ -3,11 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.WebUtilities;
-using Microsoft.Extensions.Logging;
 
 namespace DeepSeekDesktop.Gateway;
 
@@ -57,11 +53,10 @@ public sealed class DeepAiOAuth(HttpClient http, DeepAiProduct? product = null, 
     private readonly DeepAiProduct product = product ?? new DeepAiProduct();
     private readonly TimeSpan retryBase = retryBaseDelay ?? TimeSpan.FromMilliseconds(500);
 
-    private static string Base64Url(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-    public static string Challenge(string verifier) => Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
+    public static string Challenge(string verifier) => LoopbackOAuth.Challenge(verifier);
     public static (string Verifier, string Challenge) NewPkce()
     {
-        string verifier = Base64Url(RandomNumberGenerator.GetBytes(32));
+        string verifier = LoopbackOAuth.Base64Url(RandomNumberGenerator.GetBytes(32));
         return (verifier, Challenge(verifier));
     }
 
@@ -183,53 +178,22 @@ public sealed class DeepAiOAuth(HttpClient http, DeepAiProduct? product = null, 
         var (verifier, challenge) = NewPkce();
         using var input = new DeepAiLoginInput(timeout.Token, state);
 
-        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [], ContentRootPath = AppContext.BaseDirectory });
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options =>
-        {
-            options.Listen(IPAddress.Loopback, callbackPort);
-            options.AddServerHeader = false;
-            options.Limits.MaxRequestBodySize = 0;
-        });
-        await using var app = builder.Build();
-        app.Run(async context =>
-        {
-            context.Response.Headers.CacheControl = "no-store";
-            context.Response.Headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
-            var supplied = Encoding.UTF8.GetBytes(context.Request.Query["state"].ToString());
-            var expected = Encoding.UTF8.GetBytes(state);
-            if (context.Request.Method != "GET" || context.Request.Path != "/auth-callback" || supplied.Length != expected.Length || !CryptographicOperations.FixedTimeEquals(supplied, expected))
+        return await LoopbackOAuth.RunCallbackServerAsync(
+            callbackPort,
+            "/auth-callback",
+            state,
+            "Invalid sign-in callback.",
+            "DeepAI Code 登录回调已收到，请返回 EveProxy。此页面可关闭。",
+            input.Reject,
+            input.SubmitCode,
+            async boundPort =>
             {
-                context.Response.StatusCode = 400;
-                await context.Response.WriteAsync("Invalid sign-in callback.");
-                return;
-            }
-            if (context.Request.Query.ContainsKey("error")) input.Reject();
-            else if (input.SubmitCode(context.Request.Query["code"].ToString())) { }
-            else
-            {
-                context.Response.StatusCode = 400;
-                await context.Response.WriteAsync("Missing authorization code.");
-                return;
-            }
-            context.Response.ContentType = "text/plain; charset=utf-8";
-            await context.Response.WriteAsync("DeepAI Code 登录回调已收到，请返回 DeepSeek Desktop。此页面可关闭。");
-        });
-
-        await app.StartAsync(timeout.Token);
-        try
-        {
-            int boundPort = new Uri(app.Urls.First()).Port;
-            var url = SignInUrl(state, boundPort, challenge);
-            codeReady?.Invoke(input);
-            await openBrowser(url);
-            string code = await input.Code.WaitAsync(timeout.Token);
-            return await ExchangeAsync(code, verifier, timeout.Token);
-        }
-        finally
-        {
-            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            await app.StopAsync(stop.Token);
-        }
+                var url = SignInUrl(state, boundPort, challenge);
+                codeReady?.Invoke(input);
+                await openBrowser(url);
+                string code = await input.Code.WaitAsync(timeout.Token);
+                return await ExchangeAsync(code, verifier, timeout.Token);
+            },
+            timeout.Token);
     }
 }

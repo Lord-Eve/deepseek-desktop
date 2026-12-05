@@ -1,5 +1,12 @@
 # 更新记录
 
+## Unreleased
+
+- 桌面品牌与界面升级为 **EveProxy**，引入 `WPF-UI` 重构为 Windows 11 Fluent 双主题工作台（`冰川浅色` / `深海深色`，偏好随 DPAPI 设置保存），更换多尺寸应用与托盘图标（`eveproxy.ico`）。底层可执行文件名、发布包命名及 `%LOCALAPPDATA%\DeepSeekDesktop` 数据目录保持不变，兼容旧版软件内直接升级。
+- 重组主窗口布局为常驻顶栏（运行状态、激活通道与模型、会话请求计数、分段式地址与掩码 API Key 复制、一键启停）加四页侧栏（`通道与账号`、`接入与测试`、`运行日志`、`设置与更新`），支持账号行内开关、按需查额度/查积分、折叠式编辑面板、日志关键字实时筛选与动态终端自检命令。
+- 缩减发布体积：`DeepSeekDesktop.Updater` 移除未使用的 WinForms 框架引用并启用裁剪发布（`Updater.exe` 单文件由 `68.3 MB` 降至 `10.0 MB`），`Core` 补齐 `System.Text.Json` 源生成上下文，打包脚本剔除 `source/` 中非必要的测试与工程杂项，解压总体积减少约 `63.5 MB`。
+- 抽取 `DeepSeekDesktop.Gateway` 公共回环监听、SSE 与本地 OAuth PKCE 模块，按职责拆分桌面端 `MainWindow` 局部类与托盘托管；重写 `README.md` 并将各通道接入细节拆分至 `docs/` 独立文档。
+
 ## 0.7.0 — 2026-12-04
 
 - 新增 **DeepAI Code** 原生 C# 接入，仅监听 `127.0.0.1`，不依赖 DeepAI Code 官方桌面客户端、Node 或浏览器常驻，不读取 `~/.deepai-code` 等其他软件凭据。

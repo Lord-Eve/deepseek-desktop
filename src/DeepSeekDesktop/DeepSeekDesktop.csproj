@@ -3,13 +3,18 @@
     <OutputType>WinExe</OutputType><TargetFramework>net8.0-windows</TargetFramework>
     <UseWPF>true</UseWPF><UseWindowsForms>true</UseWindowsForms><EnableWindowsTargeting>true</EnableWindowsTargeting>
     <ImplicitUsings>disable</ImplicitUsings><Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>0.7.0</Version><AssemblyName>DeepSeekDesktop</AssemblyName><ApplicationManifest>app.manifest</ApplicationManifest>
-    <ApplicationIcon>Assets/deepseek-whale-girl.ico</ApplicationIcon>
+    <Version>0.7.0</Version><AssemblyName>DeepSeekDesktop</AssemblyName><Product>EveProxy</Product><ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets/eveproxy.ico</ApplicationIcon>
   </PropertyGroup>
-  <ItemGroup><ProjectReference Include="../DeepSeekDesktop.Core/DeepSeekDesktop.Core.csproj" /><ProjectReference Include="../DeepSeekDesktop.Gateway/DeepSeekDesktop.Gateway.csproj" /></ItemGroup>
   <ItemGroup>
-    <Resource Include="Assets/deepseek-whale-girl.ico" />
-    <Resource Include="Assets/deepseek-whale-girl.png" />
+    <PackageReference Include="WPF-UI" Version="4.3.0" />
+    <ProjectReference Include="../DeepSeekDesktop.Core/DeepSeekDesktop.Core.csproj" />
+    <ProjectReference Include="../DeepSeekDesktop.Gateway/DeepSeekDesktop.Gateway.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Resource Include="Assets/eveproxy.ico" />
+    <Resource Include="Assets/eveproxy.png" />
   </ItemGroup>
 </Project>

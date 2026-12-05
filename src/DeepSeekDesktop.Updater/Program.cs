@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using DeepSeekDesktop.Core;
 
@@ -8,7 +9,7 @@ try
 {
     if (args.Length != 1) throw new IOException("更新参数缺失，请从主程序启动更新。");
     string planFile = Path.GetFullPath(args[0]);
-    plan = JsonSerializer.Deserialize<UpdatePlan>(File.ReadAllText(planFile)) ?? throw new IOException("更新信息无效。");
+    plan = JsonSerializer.Deserialize(File.ReadAllText(planFile), UpdatePlanJsonContext.Default.UpdatePlan) ?? throw new IOException("更新信息无效。");
     if (!string.Equals(Path.GetDirectoryName(planFile), Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), StringComparison.OrdinalIgnoreCase) ||
         !string.Equals(Path.GetDirectoryName(planFile), plan.SessionDirectory, StringComparison.OrdinalIgnoreCase) ||
         !System.Version.TryParse(plan.Version, out _)) throw new IOException("更新暂存位置无效。");
@@ -64,7 +65,17 @@ catch (Exception ex)
         if (mayRestart && ex is not AggregateException && ex is not OperationCanceledException)
             try { Process.Start(new ProcessStartInfo(Path.Combine(plan.InstallDirectory, UpdatePackage.Executable)) { UseShellExecute = false, WorkingDirectory = plan.InstallDirectory }); } catch (Exception) { }
     }
-    MessageBox.Show("更新未完成。" + (ex is AggregateException ? "恢复也遇到问题，请保留备份并手动恢复。" : "原版本和设置已保留，可稍后重试。") +
-        (plan == null ? "" : "\n\n更新备份位置：" + plan.SessionDirectory), "DeepSeek Desktop 更新", MessageBoxButtons.OK, MessageBoxIcon.Error);
+    NativeDialog.ShowError("更新未完成。" + (ex is AggregateException ? "恢复也遇到问题，请保留备份并手动恢复。" : "原版本和设置已保留，可稍后重试。") +
+        (plan == null ? "" : "\n\n更新备份位置：" + plan.SessionDirectory), "EveProxy 更新");
     Environment.ExitCode = 1;
+}
+
+internal static class NativeDialog
+{
+    private const uint MbOkIconError = 0x00000010;
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int MessageBoxW(IntPtr hWnd, string lpText, string lpCaption, uint uType);
+
+    public static void ShowError(string text, string caption) => _ = MessageBoxW(IntPtr.Zero, text, caption, MbOkIconError);
 }

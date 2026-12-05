@@ -134,7 +134,7 @@ internal static class BuddyHttp
 
     internal static UpstreamException Failure(BuddyProduct product, int status, int code = 0, bool refresh = false)
     {
-        if (code == 12403) return new UpstreamException(502, product.Name + "上游拒绝客户端版本标识，请更新 DeepSeek Desktop 后重试（上游代码 12403）。");
+        if (code == 12403) return new UpstreamException(502, product.Name + "上游拒绝客户端版本标识，请更新 EveProxy 后重试（上游代码 12403）。");
         if (code == ModelNotInPlan) return PlanRestricted(product);
         string suffix = code == 0 ? "" : $"（上游代码 {code}）";
         int classification = status is >= 200 and < 300 && code is 401 or 403 or 429 ? code : status;

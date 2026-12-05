@@ -1,34 +1,46 @@
 # 架构与维护
 
-## 数据流
+## 模块与数据流
 
 ```text
-原生桌面窗口 ── DPAPI 加密设置
-      │
-      ├─ Windows Job Object 托管引擎进程
-      └─ 私有临时 TOML 配置
-                 │
-        ds-free-api v0.5.1
-           ├─ 127.0.0.1:22217/v1 → 客户端
-           └─ DeepSeek 网页接口
+EveProxy 桌面壳层 (WPF / .NET 8 / WPF-UI)
+  │
+  ├─ %LOCALAPPDATA%\DeepSeekDesktop\settings.dpapi (当前用户 DPAPI + 私有 ACL)
+  │
+  ├─ 进程内 C# 本地网关 (DeepSeekDesktop.Gateway / ILocalGateway)
+  │    ├─ 127.0.0.1:22217/v1 ──► 接入客户端 (独立本地 API Key)
+  │    └─ 智谱清言 / Grok OAuth / CodeBuddy / WorkBuddy / DeepAI Code 上游
+  │
+  └─ Windows Job Object 托管子进程 + 私有临时 TOML (runtime/<随机ID>/)
+       └─ ds-free-api v0.5.1 (固定 SHA-256 校验)
+            ├─ 127.0.0.1:22217/v1 ──► 接入客户端
+            └─ DeepSeek 网页接口
 ```
 
-桌面窗口不通过网页管理台工作。它用每次启动随机生成的内部管理凭据读取账号池与统计；面向客户端的 API Key 独立生成并保存。
+工程分层：
 
-持久设置位于当前用户的 DPAPI 文件。运行配置、原始后端日志和统计在私有临时目录中，停止服务后清理。窗口异常退出时，Windows Job Object 会结束后端；残留目录在下次启动时清理。
+- `src/DeepSeekDesktop.Core`：设置模型与校验、TOML 生成、内部管理 JWT、日志脱敏、更新包计划与校验；不依赖 Windows UI，可在 Linux 运行核心检查。
+- `src/DeepSeekDesktop.Gateway`：通用回环监听与 SSE/OAuth 基础设施（`GatewayInfrastructure`、`OpenAiSse`、`LoopbackOAuth`），以及清言、Grok、CodeBuddy/WorkBuddy、DeepAI Code 四套协议实现。
+- `src/DeepSeekDesktop`：Fluent 桌面窗口、托盘托管、Windows DPAPI/ACL 私有存储、`EngineHost` 后端生命周期管理与软件内更新调度。
+- `src/DeepSeekDesktop.Updater`：无第三方 UI 框架依赖的独立自包含更新器，在主进程退出后执行目录校验、替换、失败回滚与重启。
 
-## 验证边界
+桌面端不使用外部网页控制台。读取 Rust 引擎账号池与统计时，每次启动生成一次性随机内部管理凭据；供外部客户端调用的本地 API Key 与内部管理凭据严格分离。运行时产生的临时 TOML 配置与引擎日志保存在 `runtime/<随机ID>/`，停止服务时删除；若进程被强制终止，Windows Job Object 会一并结束子进程，残留临时目录在下次启动时清理。
 
-- 核心回归验证字符串转义、配置校验、已知凭据脱敏和内部 JWT。
-- Windows 原生回归验证 DPAPI 往返、目录 ACL、损坏配置拒绝覆盖和 Job 退出行为。
-- 引擎契约回归运行真正的固定版本引擎，只有上游由本地模拟服务提供；不使用真实 DeepSeek 账号。
-- Win11 窗口、托盘、多显示器 DPI 和真实账号可用性仍需人工验收。
+## 回归检查边界
+
+- `tests/DeepSeekDesktop.Checks`：设置序列化、TOML 转义、JWT、脱敏与更新校验逻辑。
+- `tests/DeepSeekDesktop.WindowsChecks`：Windows DPAPI 往返、私有目录 ACL、损坏配置保护与 Job Object 联动退出。
+- `tests/engine_contract.py`：启动真实的固定版本 `ds-free-api` 连接本地模拟上游，验证接口契约（不使用真实账号）。
+- `tests/DeepSeekDesktop.GatewayChecks` / `GrokChecks` / `BuddyChecks` / `DeepAiChecks`：各 C# 通道的本地回环鉴权、OAuth PKCE、流式转换与函数工具闭环（全部连接模拟上游）。
+- `tests/DeepSeekDesktop.UiChecks`：WPF 视觉树布局、双主题资源绑定、剪贴板占用重试与状态机约束。
+- `tests/DeepSeekDesktop.UpdateChecks` 与 `tests/release-workflow-checks.ps1`：临时目录更新替换、占用回滚与 GitHub Release 工作流防覆盖逻辑。
+- 真实 Win11 多显示器 DPI、托盘交互及真实上游账号登录、验证码与额度表现仍须人工验收。
 
 ## 发布维护
 
-1. 更新 `.csproj` 版本、`CHANGELOG.md` 与 `docs/releases/v版本.md`。
-2. 推送 main，等待 Windows build and checks 通过。
-3. 创建并推送相同版本的 tag，例如 `v0.1.0`。
-4. Release workflow 重新执行检查与自包含构建，上传 ZIP、校验文件并创建预发布。
+1. 同步更新 `src/DeepSeekDesktop/DeepSeekDesktop.csproj` 与 `src/DeepSeekDesktop.Updater/DeepSeekDesktop.Updater.csproj` 的 `<Version>`、`CHANGELOG.md` 以及 `docs/releases/v版本.md`。
+2. 合并至 `main`，等待 `Windows build and checks` 工作流通过。
+3. 创建并推送同名版本 tag（如 `v0.7.0`）。
+4. `Release` 工作流重新执行全部检查与自包含打包，上传 `DeepSeekDesktop-{version}-win-x64.zip` 与 `.sha256` 并创建预发布。
 
-试用阶段保持 prerelease 标记。发布资产包含桌面端源码、上游对应源码与许可证。不要重新使用已有 tag 覆盖资产；修复后递增版本。
+发布资产附带桌面端源码、锁定的引擎源码归档（`vendor/*-source.tar.gz`）与第三方许可证声明。已发布的 tag 和资产不可覆盖；修复问题时递增版本号。

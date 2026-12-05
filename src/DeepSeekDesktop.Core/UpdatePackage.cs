@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace DeepSeekDesktop.Core;
@@ -153,3 +154,6 @@ public static class UpdatePackage
         }
     }
 }
+
+[JsonSerializable(typeof(UpdatePlan))]
+public partial class UpdatePlanJsonContext : JsonSerializerContext;

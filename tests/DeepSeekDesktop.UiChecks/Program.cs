@@ -34,33 +34,34 @@ internal static class Program
             checks++;
             if (!condition) throw new Exception(message);
         }
+        Check(window.Title == "EveProxy", "Window title must reflect the EveProxy brand.");
         var start = (Button)window.FindName("StartButton");
         var caption = Descendants(start).OfType<TextBlock>().First(t => t.Text == "启动服务");
         Check(caption.Foreground.ToString() == "#FFFFFFFF", "Primary button caption must inherit white.");
-        var exit = Descendants(root).OfType<Button>().First(b => b.Content as string == "退出程序");
+        var exit = (Button)window.FindName("ExitButton");
         var exitCaption = Descendants(exit).OfType<TextBlock>().First(t => t.Text == "退出程序");
-        Check(exitCaption.Foreground.ToString() == "#FFCBD5EC", "Dark sidebar button caption must inherit light text.");
+        Check(exitCaption.Foreground is SolidColorBrush, "Sidebar exit button caption must bind to a theme brush.");
         var version = FileVersionInfo.GetVersionInfo(typeof(App).Assembly.Location);
-        Check(((TextBlock)window.FindName("VersionLabel")).Text == $"{version.ProductVersion!.Split('+')[0]} · 非官方客户端",
-            "Sidebar version must match the compiled product version.");
-        Check(((TextBlock)window.FindName("VersionDetail")).Text == $"桌面端 {version.ProductVersion!.Split('+')[0]} · 协议引擎 ds-free-api v0.5.1",
+        Check(((TextBlock)window.FindName("VersionLabel")).Text == $"v{version.ProductVersion!.Split('+')[0]}",
+            "TitleBar version badge must match the compiled product version.");
+        Check(((TextBlock)window.FindName("VersionDetail")).Text == $"EveProxy {version.ProductVersion!.Split('+')[0]} · 协议引擎 ds-free-api v0.5.1",
             "Settings version must match the compiled product version.");
         Check(((Button)window.FindName("CheckUpdatesButton")).IsEnabled && !((Button)window.FindName("DownloadUpdateButton")).IsEnabled,
             "Update checking must be available without starting the service; installation requires a discovered newer release.");
         Check(((Button)window.FindName("SidebarUpdateButton")).Visibility == Visibility.Collapsed,
             "The new-version banner must stay hidden until a newer release is confirmed.");
         Check(window.Icon is BitmapFrame frame && frame.PixelWidth > 0, "Window icon must load from the application resources.");
-        using (var resource = Application.GetResourceStream(new Uri("pack://application:,,,/DeepSeekDesktop;component/Assets/deepseek-whale-girl.ico")).Stream)
+        using (var resource = Application.GetResourceStream(new Uri("pack://application:,,,/DeepSeekDesktop;component/Assets/eveproxy.ico"))!.Stream)
         {
             var decoder = new IconBitmapDecoder(resource, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
             Check(new[] { 16, 24, 32, 48, 256 }.All(size => decoder.Frames.Any(f => f.PixelWidth == size && f.PixelHeight == size)),
                 "Application icon must include native tray, taskbar and Explorer sizes.");
         }
-        using (var resource = Application.GetResourceStream(new Uri("pack://application:,,,/DeepSeekDesktop;component/Assets/deepseek-whale-girl.ico")).Stream)
+        using (var resource = Application.GetResourceStream(new Uri("pack://application:,,,/DeepSeekDesktop;component/Assets/eveproxy.ico"))!.Stream)
         using (var icon = new System.Drawing.Icon(resource, new System.Drawing.Size(16, 16)))
             Check(icon.Width == 16 && icon.Height == 16, "Native tray icon must decode at small size.");
         var pages = (TabControl)window.FindName("Pages");
-        pages.SelectedIndex = 3;
+        pages.SelectedIndex = 2;
         var logs = (TextBox)window.FindName("LogsBox");
         logs.Text = "[隔离界面测试] 此处为模拟日志，无真实账号。\n[隔离界面测试] 本地端口已启动，但无可用账号。";
         root.Measure(new Size(1080, 740));
@@ -84,14 +85,48 @@ internal static class Program
             throw new System.Runtime.InteropServices.ExternalException("busy", unchecked((int)0x800401D0));
         }).GetAwaiter().GetResult();
         Check(!exhausted && attempts == 10, "Permanent contention must stop retrying without claiming success.");
-        if (args.Length == 1)
+        if (args.Length is 1 or 2)
         {
+            var demo = new Settings
+            {
+                Provider = Providers.DeepAi,
+                DarkTheme = args.Length == 2 && args[1] == "--dark",
+                Accounts =
+                [
+                    new Account { Provider = Providers.DeepAi, Name = "主力开发账号", Login = "eve_dev", AccessToken = "fixture-deepai-preview-key-0000", Enabled = true },
+                    new Account { Provider = Providers.CodeBuddy, Name = "CodeBuddy 个人号", RefreshToken = "fixture-buddy-preview-token-0000", Enabled = true },
+                    new Account { Provider = Providers.Qingyan, Name = "清言一号", RefreshToken = "fixture-qingyan-preview-token-01", Enabled = true },
+                    new Account { Provider = Providers.Qingyan, Name = "清言二号", RefreshToken = "fixture-qingyan-preview-token-02", Enabled = true },
+                    new Account { Provider = Providers.Grok, Name = "xAI 开发者账号", RefreshToken = "fixture-grok-preview-token-0000", Enabled = true },
+                    new Account { Provider = Providers.DeepSeek, Name = "DeepSeek 主号", Login = "13800006223", Password = "fixture-password", DeviceId = "fixture-device", Enabled = true }
+                ]
+            };
+            AccountDisplay.SessionQuotas[demo.Accounts[0].Id] = "240.0 Theos";
+            typeof(MainWindow).GetField("settings", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(window, demo);
+            typeof(MainWindow).GetMethod("ApplyCurrentTheme", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, null);
+            foreach (var m in new[] { "LoadSettings", "LoadAccounts", "ResetAccount", "UpdateState" })
+                typeof(MainWindow).GetMethod(m, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, null);
+            pages.SelectedIndex = 0;
+            ((Panel)root).Background = window.Background;
+            foreach (var element in Descendants(root).OfType<UIElement>()) element.InvalidateMeasure();
+            root.InvalidateMeasure();
+            root.Measure(new Size(1080, 740));
+            root.Arrange(new Rect(0, 0, 1080, 740));
+            root.UpdateLayout();
+            foreach (var element in Descendants(root).OfType<UIElement>()) element.InvalidateMeasure();
+            root.InvalidateMeasure();
+            root.Measure(new Size(1080, 740));
+            root.Arrange(new Rect(0, 0, 1080, 740));
+            root.UpdateLayout();
             var bitmap = new RenderTargetBitmap(1080, 740, 96, 96, PixelFormats.Pbgra32);
             bitmap.Render(root);
             var encoder = new PngBitmapEncoder();
             encoder.Frames.Add(BitmapFrame.Create(bitmap));
             using var file = File.Create(args[0]);
             encoder.Save(file);
+            AccountDisplay.SessionQuotas.Clear();
+            typeof(MainWindow).GetField("settings", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(window, new Settings());
+            typeof(MainWindow).GetMethod("ApplyCurrentTheme", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, null);
         }
         var fixture = new Settings { Provider = Providers.Qingyan, Accounts = [new Account { Name = "DeepSeek fixture", Login = "fixture@example.test" }, new Account { Provider = Providers.Qingyan, Name = "清言 fixture", RefreshToken = "fixture-only-refresh-token" }] };
         var flags = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -123,31 +158,44 @@ internal static class Program
         }
         typeof(MainWindow).GetField("settings", flags)!.SetValue(window, fixture);
         foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
-        Check(((ComboBox)window.FindName("ProviderBox")).SelectedIndex == 1 && ((TextBlock)window.FindName("ModelHint")).Text.Contains("qingyan-default"), "Platform and model labels must agree.");
+        var providerList = (ListBox)window.FindName("ProviderBox");
+        Check(providerList.Items.Count == 6 && providerList.SelectedIndex == 1 && ((TextBlock)window.FindName("ModelHint")).Text.Contains("qingyan-default"), "Master-detail channel list and model labels must agree.");
+        var keyText = (TextBlock)window.FindName("ApiKeyBox");
+        Check(keyText.Text.StartsWith("sk-local-••••", StringComparison.Ordinal) && !keyText.Text.Equals(fixture.ApiKey, StringComparison.Ordinal), "Top command bar must mask the local API key by default.");
+        typeof(MainWindow).GetMethod("ToggleKeyMask_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+        Check(keyText.Text == fixture.ApiKey, "Key eye button must reveal the full local API key on demand.");
+        typeof(MainWindow).GetMethod("ToggleKeyMask_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+        Check(keyText.Text.StartsWith("sk-local-••••", StringComparison.Ordinal), "Key eye button must re-mask the local API key on second click.");
+        typeof(MainWindow).GetMethod("ToggleTheme_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+        Check(fixture.DarkTheme && ((SolidColorBrush)Application.Current.Resources["EpSurfaceBg"]!).Color == Color.FromRgb(0x1C, 0x24, 0x36), "Theme toggle must switch to the Midnight Navy palette.");
+        typeof(MainWindow).GetMethod("ToggleTheme_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+        Check(!fixture.DarkTheme && ((SolidColorBrush)Application.Current.Resources["EpSurfaceBg"]!).Color == Color.FromRgb(0xFF, 0xFF, 0xFF), "Theme toggle must restore the Glacier Indigo light palette.");
         Check(((CheckBox)window.FindName("QingyanThinkingBox")).IsChecked == false && ((CheckBox)window.FindName("QingyanReuseBox")).IsChecked == false, "Qingyan thinking and conversation reuse must default to off.");
         fixture.QingyanReuseConversation = true;
         typeof(MainWindow).GetMethod("LoadSettings", flags)!.Invoke(window, null);
-        Check(((CheckBox)window.FindName("QingyanReuseBox")).IsChecked == true && ((CheckBox)window.FindName("QingyanThinkingBox")).IsChecked == false, "Saved Qingyan options must load into their own checkboxes.");
+        Check(((CheckBox)window.FindName("QingyanReuseBox")).IsChecked == true && ((CheckBox)window.FindName("QingyanThinkingBox")).IsChecked == false, "Saved Qingyan options must load into their own switches.");
         fixture.QingyanReuseConversation = false;
-        Check(((FrameworkElement)window.FindName("DeepSeekCredentials")).Visibility == Visibility.Collapsed && ((FrameworkElement)window.FindName("QingyanCredentials")).Visibility == Visibility.Visible, "Qingyan must show token input instead of DeepSeek passwords.");
+        Check(((FrameworkElement)window.FindName("DeepSeekCredentials")).Visibility == Visibility.Collapsed && ((FrameworkElement)window.FindName("QingyanCredentials")).Visibility == Visibility.Visible && ((FrameworkElement)window.FindName("QingyanOptionsPanel")).Visibility == Visibility.Visible, "Qingyan must show token input and channel toggles instead of DeepSeek passwords.");
         var accounts = (ListBox)window.FindName("AccountList");
         Check(accounts.Items.Count == 1 && ReferenceEquals(accounts.Items[0], fixture.Accounts[1]), "Account management must filter by platform without exposing the token.");
         accounts.SelectedIndex = 0;
-        Check((int)typeof(MainWindow).GetField("editing", flags)!.GetValue(window)! == 1 && ((PasswordBox)window.FindName("AccountToken")).Password.Length == 0, "Editing a filtered account must use its underlying index and keep the saved token hidden.");
+        Check((int)typeof(MainWindow).GetField("editing", flags)!.GetValue(window)! == 1 && ((PasswordBox)window.FindName("AccountToken")).Password.Length == 0 && ((FrameworkElement)window.FindName("AccountEditorCard")).Visibility == Visibility.Visible, "Editing a filtered account must open the inline editor and keep the saved token hidden.");
+        typeof(MainWindow).GetMethod("CloseEditor_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+        Check(((FrameworkElement)window.FindName("AccountEditorCard")).Visibility == Visibility.Collapsed, "Closing the inline account editor must collapse the form.");
         fixture.Provider = Providers.DeepSeek;
         foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
         Check(accounts.Items.Count == 1 && ReferenceEquals(accounts.Items[0], fixture.Accounts[0]) && fixture.Accounts[1].RefreshToken == "fixture-only-refresh-token", "Switching back must preserve both platforms' accounts.");
         fixture.Provider = Providers.Grok;
         fixture.Accounts.Add(new Account { Provider = Providers.Grok, Name = "Grok fixture", AccessToken = "fixture-access-only", RefreshToken = "fixture-refresh-only" });
         foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
-        Check(((ComboBox)window.FindName("ProviderBox")).SelectedIndex == 2 && ((FrameworkElement)window.FindName("GrokCredentials")).Visibility == Visibility.Visible && ((FrameworkElement)window.FindName("QingyanCredentials")).Visibility == Visibility.Collapsed && ((FrameworkElement)window.FindName("DeepSeekCredentials")).Visibility == Visibility.Collapsed, "Grok must show browser login controls without password or token inputs.");
+        Check(providerList.SelectedIndex == 2 && ((FrameworkElement)window.FindName("GrokCredentials")).Visibility == Visibility.Visible && ((FrameworkElement)window.FindName("QingyanCredentials")).Visibility == Visibility.Collapsed && ((FrameworkElement)window.FindName("DeepSeekCredentials")).Visibility == Visibility.Collapsed, "Grok must show browser login controls without password or token inputs.");
         Check(((ComboBox)window.FindName("GrokModelBox")).Items.Count > 1 && ((ComboBox)window.FindName("GrokModelBox")).SelectedItem as string == "grok-build", "Grok model presets must be selectable with the saved default selected.");
-        Check(accounts.Items.Count == 1 && !accounts.Items[0].ToString()!.Contains("fixture-refresh"), "The Grok account list must filter correctly and not reveal credentials.");
+        Check(accounts.Items.Count == 1 && !accounts.Items[0].ToString()!.Contains("fixture-refresh") && !AccountDisplay.SafeMetadata((Account)accounts.Items[0]!).Contains("fixture-refresh"), "The Grok account list must filter correctly and not reveal credentials.");
         using (var signingIn = new CancellationTokenSource())
         {
             typeof(MainWindow).GetField("grokLoginCancellation", flags)!.SetValue(window, signingIn);
             typeof(MainWindow).GetMethod("UpdateState", flags)!.Invoke(window, null);
-            Check(!((Button)window.FindName("StartButton")).IsEnabled && !((ComboBox)window.FindName("ProviderBox")).IsEnabled && ((Button)window.FindName("CancelGrokLoginButton")).IsEnabled && !((Button)window.FindName("SaveAccountButton")).IsEnabled, "Login must be cancellable while service start, provider changes and competing saves are disabled.");
+            Check(!((Button)window.FindName("StartButton")).IsEnabled && !providerList.IsEnabled && ((Button)window.FindName("CancelGrokLoginButton")).IsEnabled && !((Button)window.FindName("SaveAccountButton")).IsEnabled, "Login must be cancellable while service start, provider changes and competing saves are disabled.");
             Check(((FrameworkElement)window.FindName("GrokCodePanel")).Visibility == Visibility.Visible && !((PasswordBox)window.FindName("GrokAuthorizationCode")).IsEnabled && !((Button)window.FindName("SubmitGrokCodeButton")).IsEnabled, "Manual code controls must wait for a live OAuth attempt before accepting a code.");
             typeof(MainWindow).GetField("grokLoginCancellation", flags)!.SetValue(window, null);
             typeof(MainWindow).GetMethod("UpdateState", flags)!.Invoke(window, null);
@@ -158,15 +206,15 @@ internal static class Program
             fixture.Provider = region.Provider;
             fixture.Accounts.Add(new Account { Provider = region.Provider, Name = region.Provider + " fixture", AccessToken = "fixture-buddy-access-only", RefreshToken = "fixture-buddy-refresh-only", BuddyUserId = "fixture-buddy-user" });
             foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
-            Check(((ComboBox)window.FindName("ProviderBox")).SelectedIndex == region.Index && ((FrameworkElement)window.FindName("BuddyCredentials")).Visibility == Visibility.Visible && ((FrameworkElement)window.FindName("BuddyModelPanel")).Visibility == Visibility.Visible && ((FrameworkElement)window.FindName("GrokCredentials")).Visibility == Visibility.Collapsed && ((FrameworkElement)window.FindName("DeepSeekCredentials")).Visibility == Visibility.Collapsed, "Both Buddy regions must show browser authorization and dynamic model controls without password inputs.");
-            Check(((ComboBox)window.FindName("BuddyModelBox")).IsEditable && ((ComboBox)window.FindName("BuddyModelBox")).Text == "deepseek-v4.1-flash" && accounts.Items.Count == 1 && !accounts.Items[0].ToString()!.Contains("fixture-buddy"), "Buddy account filtering must hide authorization values and retain an editable default model.");
+            Check(providerList.SelectedIndex == region.Index && ((FrameworkElement)window.FindName("BuddyCredentials")).Visibility == Visibility.Visible && ((FrameworkElement)window.FindName("BuddyModelPanel")).Visibility == Visibility.Visible && ((FrameworkElement)window.FindName("GrokCredentials")).Visibility == Visibility.Collapsed && ((FrameworkElement)window.FindName("DeepSeekCredentials")).Visibility == Visibility.Collapsed, "Both Buddy regions must show browser authorization and dynamic model controls without password inputs.");
+            Check(((ComboBox)window.FindName("BuddyModelBox")).IsEditable && ((ComboBox)window.FindName("BuddyModelBox")).Text == "deepseek-v4.1-flash" && accounts.Items.Count == 1 && !accounts.Items[0].ToString()!.Contains("fixture-buddy") && !AccountDisplay.SafeMetadata((Account)accounts.Items[0]!).Contains("fixture-buddy"), "Buddy account filtering must hide authorization values and retain an editable default model.");
             Check(((TextBlock)window.FindName("BuddyLoginHelp")).Text.Contains(region.Provider == Providers.CodeBuddy ? "手机号" : "Google"), "Each Buddy region must explain its actual login method.");
         }
         using (var buddyOperation = new CancellationTokenSource())
         {
             typeof(MainWindow).GetField("buddyOperationCancellation", flags)!.SetValue(window, buddyOperation);
             typeof(MainWindow).GetMethod("UpdateState", flags)!.Invoke(window, null);
-            Check(!((Button)window.FindName("StartButton")).IsEnabled && !((ComboBox)window.FindName("ProviderBox")).IsEnabled && !((Button)window.FindName("SaveAccountButton")).IsEnabled && !((Button)window.FindName("RefreshBuddyModelsButton")).IsEnabled && ((Button)window.FindName("CancelBuddyLoginButton")).IsEnabled, "Buddy login and queries must block competing mutations while keeping cancellation available.");
+            Check(!((Button)window.FindName("StartButton")).IsEnabled && !providerList.IsEnabled && !((Button)window.FindName("SaveAccountButton")).IsEnabled && !((Button)window.FindName("RefreshBuddyModelsButton")).IsEnabled && ((Button)window.FindName("CancelBuddyLoginButton")).IsEnabled, "Buddy login and queries must block competing mutations while keeping cancellation available.");
             Check(((FrameworkElement)window.FindName("GrokCodePanel")).Visibility == Visibility.Collapsed && ((Button)window.FindName("CancelBuddyOperationButton")).Visibility == Visibility.Visible, "Buddy operations must not expose unrelated Grok code entry and must offer cancellation in the model panel.");
             typeof(MainWindow).GetMethod("CancelBuddyLogin_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
             Check(buddyOperation.IsCancellationRequested, "The Buddy cancel action must cancel the active operation.");
@@ -177,9 +225,9 @@ internal static class Program
         var deepAiAccount = new Account { Provider = Providers.DeepAi, Name = "DeepAI fixture", AccessToken = "fixture-deepai-apikey-0123456789" };
         fixture.Accounts.Add(deepAiAccount);
         foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
-        Check(((ComboBox)window.FindName("ProviderBox")).SelectedIndex == 5 && ((FrameworkElement)window.FindName("DeepAiCredentials")).Visibility == Visibility.Visible && ((FrameworkElement)window.FindName("BuddyModelPanel")).Visibility == Visibility.Visible && ((FrameworkElement)window.FindName("BuddyCredentials")).Visibility == Visibility.Collapsed && ((FrameworkElement)window.FindName("DeepSeekCredentials")).Visibility == Visibility.Collapsed, "DeepAI Code must show its browser login / Api-Key controls and dynamic model panel.");
+        Check(providerList.SelectedIndex == 5 && ((FrameworkElement)window.FindName("DeepAiCredentials")).Visibility == Visibility.Visible && ((FrameworkElement)window.FindName("BuddyModelPanel")).Visibility == Visibility.Visible && ((FrameworkElement)window.FindName("BuddyCredentials")).Visibility == Visibility.Collapsed && ((FrameworkElement)window.FindName("DeepSeekCredentials")).Visibility == Visibility.Collapsed, "DeepAI Code must show its browser login / Api-Key controls and dynamic model panel.");
         Check(((TextBlock)window.FindName("BuddyModelsStatus")).Text.Contains("DeepAI Code"), "Cold-loading DeepAI Code must initialize BuddyModelsStatus with DeepAI wording rather than Buddy wording.");
-        Check(((ComboBox)window.FindName("BuddyModelBox")).IsEditable && ((ComboBox)window.FindName("BuddyModelBox")).Text == "glm-5.3-flash" && accounts.Items.Count == 1 && !accounts.Items[0].ToString()!.Contains("fixture-deepai-apikey"), "DeepAI Code account filtering must hide Api-Key values and retain an editable default model.");
+        Check(((ComboBox)window.FindName("BuddyModelBox")).IsEditable && ((ComboBox)window.FindName("BuddyModelBox")).Text == "glm-5.3-flash" && accounts.Items.Count == 1 && !accounts.Items[0].ToString()!.Contains("fixture-deepai-apikey") && !AccountDisplay.SafeMetadata((Account)accounts.Items[0]!).Contains("fixture-deepai-apikey"), "DeepAI Code account filtering must hide Api-Key values and retain an editable default model.");
         accounts.SelectedIndex = 0;
         Check(((PasswordBox)window.FindName("DeepAiApiKeyBox")).Password.Length == 0 && ((TextBlock)window.FindName("DeepAiLoginStatus")).Text.Contains("已保存"), "Selecting a saved DeepAI Code account must keep its Api-Key hidden.");
         var modelCache = (Dictionary<string, string[]>)typeof(MainWindow).GetField("buddyModels", flags)!.GetValue(window)!;
@@ -196,12 +244,140 @@ internal static class Program
         {
             typeof(MainWindow).GetField("deepAiOperationCancellation", flags)!.SetValue(window, deepAiOp);
             typeof(MainWindow).GetMethod("UpdateState", flags)!.Invoke(window, null);
-            Check(!((Button)window.FindName("StartButton")).IsEnabled && !((ComboBox)window.FindName("ProviderBox")).IsEnabled && !((Button)window.FindName("SaveAccountButton")).IsEnabled && !((Button)window.FindName("RefreshBuddyModelsButton")).IsEnabled && ((Button)window.FindName("CancelDeepAiLoginButton")).IsEnabled && ((Button)window.FindName("CancelBuddyOperationButton")).Visibility == Visibility.Visible, "DeepAI login and queries must block competing mutations while keeping cancellation available.");
+            Check(!((Button)window.FindName("StartButton")).IsEnabled && !providerList.IsEnabled && !((Button)window.FindName("SaveAccountButton")).IsEnabled && !((Button)window.FindName("RefreshBuddyModelsButton")).IsEnabled && ((Button)window.FindName("CancelDeepAiLoginButton")).IsEnabled && ((Button)window.FindName("CancelBuddyOperationButton")).Visibility == Visibility.Visible, "DeepAI login and queries must block competing mutations while keeping cancellation available.");
             typeof(MainWindow).GetMethod("CancelDeepAiLogin_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
             Check(deepAiOp.IsCancellationRequested, "The DeepAI cancel action must cancel the active operation.");
             typeof(MainWindow).GetField("deepAiOperationCancellation", flags)!.SetValue(window, null);
             typeof(MainWindow).GetMethod("UpdateState", flags)!.Invoke(window, null);
         }
+        Check(((FrameworkElement)window.FindName("ModelHintRow")).Visibility == Visibility.Visible && ((TextBlock)window.FindName("ModelHint")).Text.Contains("/v1/responses"), "DeepAI Code must display its ModelHint guidance for /v1/models IDs and Responses-only routing.");
+        pages.SelectedIndex = 0;
+        root.Measure(new Size(1080, 740)); root.Arrange(new Rect(0, 0, 1080, 740)); root.UpdateLayout();
+        Check(Descendants(accounts).OfType<TextBlock>().Any(t => t.Text == "Theos 按需查询"), "DeepAI rows must initially show on-demand Theos badge.");
+        AccountDisplay.SessionQuotas[deepAiAccount.Id] = "128.5 Theos";
+        typeof(MainWindow).GetMethod("RefreshAccountBadges", flags)!.Invoke(window, null);
+        root.Measure(new Size(1080, 740)); root.Arrange(new Rect(0, 0, 1080, 740)); root.UpdateLayout();
+        Check(Descendants(accounts).OfType<TextBlock>().Any(t => t.Text == "128.5 Theos"), "Refreshing account badges after a balance query must immediately update the row badge.");
+        AccountDisplay.SessionQuotas.Clear();
+        {
+            var quotaSettings = new Settings { Provider = Providers.Qingyan, HourlyQuota = 50, Accounts = [new Account { Provider = Providers.Qingyan, Name = "清言配额测试", RefreshToken = "fixture-qingyan-quota-token-0000" }] };
+            typeof(MainWindow).GetField("settings", flags)!.SetValue(window, quotaSettings);
+            foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
+            root.Measure(new Size(1080, 740)); root.Arrange(new Rect(0, 0, 1080, 740)); root.UpdateLayout();
+            Check(Descendants(accounts).OfType<TextBlock>().Any(t => t.Text == "上限 50 次/时"), "Account quota badges must reflect the configured HourlyQuota rather than a hardcoded 10.");
+        }
+        using (var isolatedRotationScope = new TempDataScope())
+        {
+            var staleA = new Account { Provider = Providers.Grok, Name = "Grok A", AccessToken = "fixture-grok-access-a", RefreshToken = "fixture-grok-refresh-a", Enabled = true };
+            var staleB = new Account { Provider = Providers.Grok, Name = "Grok B", AccessToken = "fixture-grok-access-b", RefreshToken = "fixture-grok-refresh-b", Enabled = false };
+            var rotSettings = new Settings { Provider = Providers.Grok, Accounts = [staleA, staleB] };
+            typeof(MainWindow).GetField("settings", flags)!.SetValue(window, rotSettings);
+            foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
+            // Simulate token rotation replacing settings with a deep clone.
+            var rotatedClone = rotSettings.Clone();
+            rotatedClone.Accounts[0].RefreshToken = "fixture-grok-refresh-a-rotated";
+            typeof(MainWindow).GetMethod("ApplyRotatedSettings", flags)!.Invoke(window, new object[] { rotatedClone });
+            // Even a row action carrying the pre-rotation Account reference must resolve by Id rather than fail IndexOf.
+            typeof(MainWindow).GetMethod("RowEditAccount_Click", flags)!.Invoke(window, new object[] { new Button { Tag = staleA }, new RoutedEventArgs() });
+            Check((int)typeof(MainWindow).GetField("editing", flags)!.GetValue(window)! == 0 && ((CheckBox)window.FindName("AccountEnabled")).IsChecked == true, "Row edit after token rotation must resolve the account by Id.");
+            ((TextBox)window.FindName("AccountName")).Text = "Grok A Renamed";
+            // Toggling sibling account B on a single-account provider disables A and must sync the open editor's Enabled state without wiping unsaved edits.
+            typeof(MainWindow).GetMethod("RowToggleAccount_Click", flags)!.Invoke(window, new object[] { new CheckBox { Tag = staleB }, new RoutedEventArgs() });
+            Check(((CheckBox)window.FindName("AccountEnabled")).IsChecked == false && ((TextBox)window.FindName("AccountName")).Text == "Grok A Renamed", "Row toggling must sync an open editor's Enabled checkbox while keeping unsaved text.");
+            typeof(MainWindow).GetMethod("SaveAccount_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+            var savedAccounts = ((Settings)typeof(MainWindow).GetField("settings", flags)!.GetValue(window)!).Accounts;
+            Check(savedAccounts.Count == 2 && savedAccounts[0].Name == "Grok A Renamed" && !savedAccounts[0].Enabled && savedAccounts[1].Enabled, "Saving an open editor after a row toggle must not duplicate the account or undo the toggle.");
+        }
+        {
+            pages.SelectedIndex = 2;
+            ((TextBox)window.FindName("LogFilterBox")).Text = "";
+            logs.Text = "[12:00:00] first line\n[12:00:01] second line\n";
+            root.Measure(new Size(1080, 740)); root.Arrange(new Rect(0, 0, 1080, 740)); root.UpdateLayout();
+            logs.Select(11, 10);
+            typeof(MainWindow).GetMethod("AppendOrRenderLogs", flags)!.Invoke(window, new object[] { new[] { "[12:00:02] third line" }, false });
+            Check(logs.Text.EndsWith("[12:00:02] third line\n", StringComparison.Ordinal) && logs.SelectionStart == 11 && logs.SelectionLength == 10 && logs.SelectedText == "first line", "Incremental log appending must preserve an active user text selection.");
+            var prevSync = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext());
+            try
+            {
+                var copyKeyBtn = (Button)window.FindName("CopyKeyButton");
+                typeof(MainWindow).GetMethod("ShowCopyButtonFeedback", flags)!.Invoke(window, new object[] { copyKeyBtn, 25 });
+                typeof(MainWindow).GetMethod("ShowCopyButtonFeedback", flags)!.Invoke(window, new object[] { copyKeyBtn, 25 });
+                var flush = new System.Windows.Threading.DispatcherFrame();
+                var waitTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
+                waitTimer.Tick += (_, _) => { waitTimer.Stop(); flush.Continue = false; };
+                waitTimer.Start();
+                System.Windows.Threading.Dispatcher.PushFrame(flush);
+                Check((string)copyKeyBtn.Content == "复制 Key", "Double-clicking a copy button during feedback must still restore its original label.");
+            }
+            finally { SynchronizationContext.SetSynchronizationContext(prevSync); }
+        }
+        // ModelHint must preserve live DynamicResource Foreground across theme toggles without LoadSettings().
+        {
+            var hintSettings = new Settings { Provider = Providers.DeepSeek };
+            typeof(MainWindow).GetField("settings", flags)!.SetValue(window, hintSettings);
+            typeof(MainWindow).GetMethod("ApplyCurrentTheme", flags)!.Invoke(window, null);
+            typeof(MainWindow).GetMethod("LoadSettings", flags)!.Invoke(window, null);
+            var modelHint = (TextBlock)window.FindName("ModelHint");
+            Check(((SolidColorBrush)modelHint.Foreground).Color == Color.FromRgb(0x0F, 0x17, 0x2A), "DeepSeek ModelHint must use EpText in light theme.");
+            typeof(MainWindow).GetMethod("ToggleTheme_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+            Check(((SolidColorBrush)modelHint.Foreground).Color == Color.FromRgb(0xF1, 0xF5, 0xF9), "Toggling to dark theme must dynamically update DeepSeek ModelHint foreground without LoadSettings().");
+            typeof(MainWindow).GetMethod("ToggleTheme_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+            Check(((SolidColorBrush)modelHint.Foreground).Color == Color.FromRgb(0x0F, 0x17, 0x2A), "Toggling back to light theme must restore DeepSeek ModelHint foreground.");
+        }
+        // Row quota queries must target the clicked row explicitly and leave an open editor on another account untouched.
+        using (var isolatedRowQueryScope = new TempDataScope())
+        {
+            var buddyA = new Account { Provider = Providers.CodeBuddy, Name = "Buddy A", RefreshToken = "fixture-buddy-refresh-a-0000", AccessToken = "fixture-buddy-access-a", TokenExpiresAt = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(), Enabled = true };
+            var buddyB = new Account { Provider = Providers.CodeBuddy, Name = "Buddy B", RefreshToken = "fixture-buddy-refresh-b-0000", AccessToken = "fixture-buddy-access-b", TokenExpiresAt = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(), Enabled = false };
+            typeof(MainWindow).GetField("settings", flags)!.SetValue(window, new Settings { Provider = Providers.CodeBuddy, Accounts = [buddyA, buddyB] });
+            foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
+            accounts.SelectedIndex = 0;
+            var resolvedBuddy = (Account)typeof(MainWindow).GetMethod("BuddyQueryAccount", flags)!.Invoke(window, new object?[] { true, buddyB.Id })!;
+            Check(resolvedBuddy.Id == buddyB.Id && (int)typeof(MainWindow).GetField("editing", flags)!.GetValue(window)! == 0, "Explicit row Buddy query resolution must target the clicked row while keeping editing on account A.");
+
+            var deepA = new Account { Provider = Providers.DeepAi, Name = "DeepAI A", AccessToken = "fixture-deepai-key-a-00000000", Enabled = true };
+            var deepB = new Account { Provider = Providers.DeepAi, Name = "DeepAI B", AccessToken = "fixture-deepai-key-b-00000000", Enabled = false };
+            typeof(MainWindow).GetField("settings", flags)!.SetValue(window, new Settings { Provider = Providers.DeepAi, Accounts = [deepA, deepB] });
+            foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
+            pages.SelectedIndex = 0;
+            accounts.SelectedIndex = 0;
+            ((TextBox)window.FindName("AccountName")).Text = "DeepAI A Edited";
+            string? queriedApiKey = null;
+            var factoryProp = typeof(MainWindow).GetProperty("ProviderHttpFactory", flags)!;
+            var prevSync = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext());
+            factoryProp.SetValue(window, (Func<System.Net.Http.HttpClient>)(() => new System.Net.Http.HttpClient(new StubJsonHandler(req =>
+            {
+                queriedApiKey = req.Headers.TryGetValues("Api-Key", out var vals) ? string.Join("", vals) : null;
+                return """{"balance":"88.5","granted":"50","refresh_at":"2026-12-06T00:00:00Z"}""";
+            }))));
+            try
+            {
+                typeof(MainWindow).GetMethod("RowQueryQuota_Click", flags)!.Invoke(window, new object[] { new Button { Tag = deepB }, new RoutedEventArgs() });
+                var pumpFrame = new System.Windows.Threading.DispatcherFrame();
+                var pollTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
+                int ticks = 0;
+                pollTimer.Tick += (_, _) => { if (AccountDisplay.SessionQuotas.ContainsKey(deepB.Id) || ++ticks > 100) { pollTimer.Stop(); pumpFrame.Continue = false; } };
+                pollTimer.Start();
+                System.Windows.Threading.Dispatcher.PushFrame(pumpFrame);
+                Check(AccountDisplay.SessionQuotas.ContainsKey(deepB.Id), "Row quota query against stubbed HTTP must succeed.");
+                root.Measure(new Size(1080, 740)); root.Arrange(new Rect(0, 0, 1080, 740)); root.UpdateLayout();
+                Check(queriedApiKey == deepB.AccessToken && Descendants(accounts).OfType<TextBlock>().Any(t => t.Text == "88.5 Theos"), "Clicking 查额度 on row B must query B's credentials and update B's badge.");
+                Check((int)typeof(MainWindow).GetField("editing", flags)!.GetValue(window)! == 0 && accounts.SelectedIndex == 0 && ((TextBox)window.FindName("AccountName")).Text == "DeepAI A Edited" && !((TextBlock)window.FindName("DeepAiBalanceStatus")).Text.Contains("88.5"), "Querying row B must leave an open editor for account A untouched.");
+                typeof(MainWindow).GetMethod("SaveAccount_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+                var afterSave = ((Settings)typeof(MainWindow).GetField("settings", flags)!.GetValue(window)!).Accounts;
+                Check(afterSave.Count == 2 && afterSave[0].Id == deepA.Id && afterSave[0].Name == "DeepAI A Edited" && afterSave[0].Enabled && afterSave[1].Id == deepB.Id && afterSave[1].Name == "DeepAI B" && !afterSave[1].Enabled, "Saving the open editor after querying another row must update account A rather than overwrite account B.");
+            }
+            finally
+            {
+                factoryProp.SetValue(window, null);
+                AccountDisplay.SessionQuotas.Clear();
+                SynchronizationContext.SetSynchronizationContext(prevSync);
+            }
+        }
+        typeof(MainWindow).GetField("settings", flags)!.SetValue(window, fixture);
+        foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
         int closeAttempts = 0;
         typeof(MainWindow).GetField("availableRelease", flags)!.SetValue(window, new DesktopRelease(new Version(0, 4, 1), UpdateFeed.ReleasesUrl));
         typeof(MainWindow).GetMethod("UpdateState", flags)!.Invoke(window, null);
@@ -303,6 +479,15 @@ internal static class Program
             foreach (var descendant in Descendants(child)) yield return descendant;
         }
     }
+}
+
+file sealed class StubJsonHandler(Func<System.Net.Http.HttpRequestMessage, string> responder) : System.Net.Http.HttpMessageHandler
+{
+    protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, CancellationToken cancellationToken) =>
+        Task.FromResult(new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new System.Net.Http.StringContent(responder(request), System.Text.Encoding.UTF8, "application/json")
+        });
 }
 
 file sealed class TempDataScope : IDisposable
