@@ -108,7 +108,8 @@ internal static class Scenarios
         h.WaitUntil(() => h.ReadSettings(data).DarkTheme, "the theme to be saved");
 
         // The account editor rejects incomplete credentials with a clear message and saves nothing.
-        Harness.Invoke(addFirst);
+        // Pages are detached while another page is shown, so elements are looked up again after navigating.
+        Harness.Invoke(h.Named(window, "+ 添加首个账号", ControlType.Button));
         h.WaitUntil(() => Harness.IsShown(Harness.Find(window, "AccountName")) && h.TextOf(window, "AccountEditorTitle") == "添加账号", "the account editor");
         h.Check(h.TextOf(window, "AccountName") == "我的 DeepSeek", "A new account must get a default name.");
         Harness.Invoke(h.Get(window, "SaveAccountButton"));
