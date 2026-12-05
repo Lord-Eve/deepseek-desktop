@@ -19,6 +19,8 @@ internal static class Program
             Console.WriteLine($"PASS: live private-repository update check; latest {release.Version}");
             return;
         }
+        // Isolate the entire UI test suite from any running desktop instance or real user settings.
+        using var suiteDataScope = new TempDataScope();
         var app = new App();
         app.InitializeComponent();
         // Do not Show or run the dispatcher: Loaded would access real user settings.

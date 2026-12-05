@@ -38,7 +38,8 @@ internal static class UpdateService
                 if (actual != release.Version.ToString()) throw new InvalidDataException("更新程序版本与发布版本不一致。");
             }, cancellation);
             cancellation.ThrowIfCancellationRequested();
-            File.Copy(helper, Path.Combine(session, UpdatePackage.Updater));
+            string stagedHelper = Path.Combine(session, "staged", UpdatePackage.Updater);
+            File.Copy(File.Exists(stagedHelper) ? stagedHelper : helper, Path.Combine(session, UpdatePackage.Updater), true);
             using var process = Process.GetCurrentProcess();
             var plan = new UpdatePlan(process.Id, process.StartTime.ToUniversalTime().Ticks, install, session, release.Version.ToString(), resumeService());
             File.WriteAllText(Path.Combine(session, "plan.json"), JsonSerializer.Serialize(plan, UpdatePlanJsonContext.Default.UpdatePlan));

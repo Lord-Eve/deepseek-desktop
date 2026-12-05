@@ -21,14 +21,20 @@ public partial class App : Application
     {
         string scope = InstanceScope();
         bool startService = ServiceLaunch.Has(e.Args, ServiceLaunch.StartServiceArgument), startInTray = ServiceLaunch.Has(e.Args, ServiceLaunch.TrayArgument);
+        bool updateSession = e.Args.Length == 2 && e.Args[0] == "--update-session";
         // Opened before the mutex so the running instance always shares the event a later launch signals.
         startRequest = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\DeepSeekDesktop-StartService-" + scope);
         instance = new Mutex(true, "Local\\DeepSeekDesktop-User-" + scope, out bool first);
+        if (!first && updateSession)
+        {
+            try { first = instance.WaitOne(TimeSpan.FromSeconds(5)); }
+            catch (AbandonedMutexException) { first = true; }
+        }
         if (!first)
         {
-            // Startup scripts must never be held up by a dialog.
+            // Startup scripts and update restarts must never be held up by a dialog.
             if (startService) startRequest.Set();
-            else if (!startInTray) MessageBox.Show("EveProxy 已在运行，请从系统托盘打开。", "EveProxy");
+            else if (!startInTray && !updateSession) MessageBox.Show("EveProxy 已在运行，请从系统托盘打开。", "EveProxy");
             Shutdown(); return;
         }
         base.OnStartup(e);

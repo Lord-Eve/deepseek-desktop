@@ -80,9 +80,19 @@ try
     using (var locked = new FileStream(Path.Combine(install, "locked.txt"), FileMode.Open, FileAccess.Read, FileShare.Read))
     {
         bool blocked = false;
-        try { await UpdatePackage.InstallAsync(lockedStage, install, Path.Combine(session, "backup-locked"), () => throw new Exception("Must not restart")); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { blocked = true; }
-        Check(blocked && File.ReadAllText(Path.Combine(install, "first.txt")) == "old-first" && File.ReadAllText(Path.Combine(install, "locked.txt")) == "old-locked", "A locked target must leave its original intact and restore any earlier replacements.");
+        string blockedMessage = "";
+        try { await UpdatePackage.InstallAsync(lockedStage, install, Path.Combine(session, "backup-locked"), () => throw new Exception("Must not restart"), TimeSpan.FromMilliseconds(150)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { blocked = true; blockedMessage = ex.Message; }
+        Check(blocked && blockedMessage.Contains("locked.txt", StringComparison.Ordinal) && File.ReadAllText(Path.Combine(install, "first.txt")) == "old-first" && File.ReadAllText(Path.Combine(install, "locked.txt")) == "old-locked", "A locked target must report the locked file, leave its original intact and restore any earlier replacements.");
     }
+    string transientStage = Path.Combine(session, "transient-stage"); Directory.CreateDirectory(transientStage);
+    File.WriteAllText(Path.Combine(transientStage, UpdatePackage.Executable), "recovered-after-transient-lock");
+    var transientLock = new FileStream(Path.Combine(install, UpdatePackage.Executable), FileMode.Open, FileAccess.Read, FileShare.Read);
+    var releaseLockTask = Task.Run(async () => { await Task.Delay(320); transientLock.Dispose(); });
+    bool transientRestarted = false;
+    await UpdatePackage.InstallAsync(transientStage, install, Path.Combine(session, "backup-transient"), () => { transientRestarted = true; return Task.CompletedTask; });
+    await releaseLockTask;
+    Check(transientRestarted && File.ReadAllText(Path.Combine(install, UpdatePackage.Executable)) == "recovered-after-transient-lock" && !Directory.EnumerateFiles(install, "*.update-*").Any(), "Transient post-exit or antivirus file locks must be retried to completion without leaving temporary files.");
     Directory.CreateDirectory(Path.Combine(install, ".git"));
     Reject(() => UpdatePackage.ValidateInstall(install, session), "Self-update must refuse a Git workspace."); Directory.Delete(Path.Combine(install, ".git"));
     Reject(() => UpdatePackage.ValidateInstall(install, Path.Combine(install, "cache")), "The update cache must stay outside the installation.");

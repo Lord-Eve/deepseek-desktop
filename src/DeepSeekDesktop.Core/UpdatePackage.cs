@@ -11,6 +11,8 @@ public static class UpdatePackage
 {
     public const string Executable = "DeepSeekDesktop.exe";
     public const string Updater = "DeepSeekDesktop.Updater.exe";
+    private static readonly TimeSpan DefaultFileRetryWindow = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan RollbackFileRetryWindow = TimeSpan.FromSeconds(3);
 
     public static bool Within(string child, string parent) => Path.GetFullPath(child).StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent)) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
@@ -82,8 +84,9 @@ public static class UpdatePackage
 
     // Only replace package files; unrelated files and the external DPAPI data directory are preserved.
     // Keep originals until the restarted application confirms that initialization succeeded.
-    public static async Task InstallAsync(string staged, string target, string backup, Func<Task> restart)
+    public static async Task InstallAsync(string staged, string target, string backup, Func<Task> restart, TimeSpan? retryWindow = null)
     {
+        TimeSpan effectiveRetry = retryWindow ?? DefaultFileRetryWindow;
         ValidateInstall(target, Path.GetDirectoryName(staged)!);
         NoLinks(staged); NoLinks(backup);
         if (Directory.Exists(backup)) throw new IOException("更新备份目录已经存在。");
@@ -106,11 +109,13 @@ public static class UpdatePackage
             {
                 string saved = Path.Combine(backup, relative);
                 Directory.CreateDirectory(Path.GetDirectoryName(saved)!);
-                File.Copy(destination, saved); originals.Add(relative);
+                await RetryIoAsync(() => File.Copy(destination, saved, true), effectiveRetry);
+                originals.Add(relative);
             }
         }
         var touched = new List<string>();
         var createdDirectories = new List<string>();
+        var staleTemporaries = new List<string>();
         try
         {
             foreach (string relative in files)
@@ -119,19 +124,22 @@ public static class UpdatePackage
                 var missing = new Stack<string>();
                 for (string? dir = Path.GetDirectoryName(destination); dir != null && !Directory.Exists(dir); dir = Path.GetDirectoryName(dir)) missing.Push(dir);
                 foreach (string dir in missing) { Directory.CreateDirectory(dir); createdDirectories.Add(dir); }
-                string temporary = destination + ".update-" + Guid.NewGuid().ToString("N");
                 try
                 {
-                    File.Copy(Path.Combine(staged, relative), temporary);
-                    File.Move(temporary, destination, true);
+                    await ReplaceFileWithRetryAsync(Path.Combine(staged, relative), destination, effectiveRetry, staleTemporaries);
                     touched.Add(relative);
                 }
-                finally { if (File.Exists(temporary)) File.Delete(temporary); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw new IOException($"无法替换文件 {relative}（可能正被资源管理器或安全软件占用）：{ex.Message}", ex);
+                }
             }
+            SweepTemporaries(staleTemporaries);
             await restart();
         }
         catch (Exception installation)
         {
+            SweepTemporaries(staleTemporaries);
             try
             {
                 var failures = new List<Exception>();
@@ -140,8 +148,10 @@ public static class UpdatePackage
                     try
                     {
                         string destination = Path.Combine(target, relative);
-                        if (originals.Contains(relative)) File.Copy(Path.Combine(backup, relative), destination, true);
-                        else if (File.Exists(destination)) File.Delete(destination);
+                        if (originals.Contains(relative))
+                            await RetryIoAsync(() => File.Copy(Path.Combine(backup, relative), destination, true), RollbackFileRetryWindow);
+                        else if (File.Exists(destination))
+                            await RetryIoAsync(() => { if (File.Exists(destination)) File.Delete(destination); }, RollbackFileRetryWindow);
                     }
                     catch (Exception ex) { failures.Add(ex); }
                 }
@@ -152,6 +162,71 @@ public static class UpdatePackage
             catch (Exception rollback) { throw new AggregateException("更新及恢复失败，旧文件保留在更新备份目录。", installation, rollback); }
             throw;
         }
+    }
+
+    private static async Task ReplaceFileWithRetryAsync(string source, string destination, TimeSpan retryWindow, List<string> staleTemporaries)
+    {
+        var deadline = DateTime.UtcNow + (retryWindow < TimeSpan.Zero ? TimeSpan.Zero : retryWindow);
+        int delayMs = 80;
+        while (true)
+        {
+            string temporary = destination + ".update-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.Copy(source, temporary);
+                File.Move(temporary, destination, true);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && DateTime.UtcNow < deadline)
+            {
+                if (!TryDeleteQuietly(temporary)) staleTemporaries.Add(temporary);
+                int remainingMs = (int)Math.Max(1, (deadline - DateTime.UtcNow).TotalMilliseconds);
+                await Task.Delay(Math.Min(delayMs, remainingMs));
+                delayMs = Math.Min(delayMs * 2, 500);
+            }
+            finally
+            {
+                if (File.Exists(temporary) && !TryDeleteQuietly(temporary))
+                    staleTemporaries.Add(temporary);
+            }
+        }
+    }
+
+    private static async Task RetryIoAsync(Action operation, TimeSpan retryWindow)
+    {
+        var deadline = DateTime.UtcNow + (retryWindow < TimeSpan.Zero ? TimeSpan.Zero : retryWindow);
+        int delayMs = 80;
+        while (true)
+        {
+            try
+            {
+                operation();
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && DateTime.UtcNow < deadline)
+            {
+                int remainingMs = (int)Math.Max(1, (deadline - DateTime.UtcNow).TotalMilliseconds);
+                await Task.Delay(Math.Min(delayMs, remainingMs));
+                delayMs = Math.Min(delayMs * 2, 500);
+            }
+        }
+    }
+
+    private static bool TryDeleteQuietly(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+            return true;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private static void SweepTemporaries(List<string> paths)
+    {
+        foreach (string path in paths)
+            TryDeleteQuietly(path);
     }
 }
 

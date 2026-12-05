@@ -1,5 +1,10 @@
 # 更新记录
 
+## Unreleased
+
+- 修复软件内更新在主进程刚退出时因系统映像句柄释放、资源管理器选中预览或 Windows Defender 实时扫描导致替换 `DeepSeekDesktop.exe` 报瞬时占用错误并立即回滚的问题：`UpdatePackage.InstallAsync` 增加最长 10 秒退避重试与残留 `.update-*` 临时文件清理。
+- 软件内更新完成 SHA-256 校验与解压后，优先使用新包内的 `DeepSeekDesktop.Updater.exe` 执行替换；`--update-session` 重启时增加单实例互斥锁等待且不弹重复运行提示框；更新失败弹窗与 `failed` 记录补充具体原因说明。
+
 ## 1.0.0 — 2026-12-05
 
 - 桌面品牌与界面升级为 **EveProxy**，引入 `WPF-UI` 重构为 Windows 11 Fluent 双主题工作台（`冰川浅色` / `深海深色`，偏好随 DPAPI 设置保存），更换多尺寸应用与托盘图标（`eveproxy.ico`）。底层可执行文件名、发布包命名及 `%LOCALAPPDATA%\DeepSeekDesktop` 数据目录保持不变，兼容旧版软件内直接升级。
