@@ -96,8 +96,9 @@ internal static class UpdateService
     public static void CleanCompleted()
     {
         string install = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+        // Best-effort and off the UI thread: a large installation folder must not delay startup.
         if (File.Exists(Path.Combine(install, UpdatePackage.Executable)))
-            UpdatePackage.CleanStaleTemporaries(install);
+            _ = Task.Run(() => { try { UpdatePackage.CleanStaleTemporaries(install); } catch (Exception) { } });
         if (!Directory.Exists(Cache)) return;
         UpdatePackage.NoLinks(Cache);
         foreach (string session in Directory.EnumerateDirectories(Cache))

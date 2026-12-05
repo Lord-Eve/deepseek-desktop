@@ -173,7 +173,11 @@ public static class UpdatePackage
 
     public static void CleanStaleTemporaries(string directory)
     {
-        if (!Directory.Exists(directory) || Directory.Exists(Path.Combine(directory, ".git")) || File.Exists(Path.Combine(directory, ".git")))
+        if (!Directory.Exists(directory)) return;
+        directory = Path.GetFullPath(directory);
+        // Same scope rules as ValidateInstall: never walk a whole drive or a Git workspace.
+        if (Path.GetPathRoot(directory) == Path.TrimEndingDirectorySeparator(directory) ||
+            Directory.Exists(Path.Combine(directory, ".git")) || File.Exists(Path.Combine(directory, ".git")))
             return;
         void Sweep(string current)
         {
@@ -197,7 +201,7 @@ public static class UpdatePackage
                 catch (UnauthorizedAccessException) { }
             }
         }
-        Sweep(Path.GetFullPath(directory));
+        Sweep(directory);
     }
 
     private static async Task ReplaceFileWithRetryAsync(string source, string destination, TimeSpan retryWindow)
