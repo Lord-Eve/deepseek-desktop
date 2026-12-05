@@ -136,9 +136,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         while (pending.Count > 0)
         {
             var node = pending.Pop();
-            if (node is FrameworkElement element && element.Name switch
+            if (node is FrameworkElement element && System.Windows.Automation.AutomationProperties.GetAutomationId(element) switch
             {
-                "TitleBarMinimizeButton" => "最小化", "TitleBarMaximizeButton" => "最大化", "TitleBarCloseButton" => "关闭", _ => null
+                "TitleBarMinimizeButton" => "最小化", "TitleBarMaximizeButton" => "最大化", "TitleBarCloseButton" => "关闭", "TitleBarHelpButton" => "帮助", _ => null
             } is string label)
                 System.Windows.Automation.AutomationProperties.SetName(element, label);
             for (int i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++) pending.Push(VisualTreeHelper.GetChild(node, i));
