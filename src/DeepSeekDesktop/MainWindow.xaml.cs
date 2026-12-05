@@ -422,6 +422,12 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             SelectPage(index);
     }
 
+    // Screen readers and other UI Automation clients select a navigation item without a click.
+    private void Navigate_Checked(object sender, RoutedEventArgs e)
+    {
+        if (IsInitialized) Navigate_Click(sender, e);
+    }
+
     private void JumpActiveProvider_Click(object sender, RoutedEventArgs e) => SelectPage(0);
     private void JumpLogs_Click(object sender, RoutedEventArgs e) => SelectPage(2);
 

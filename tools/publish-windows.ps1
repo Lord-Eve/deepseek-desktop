@@ -104,6 +104,17 @@ try {
             if (Test-Path $noticePath) { Copy-Item $noticePath (Join-Path $noticesDir ($runtime + '-' + $noticeFile)) }
         }
     }
+    if (!$SkipValidatedChecks -and (Test-Path 'tests/DeepSeekDesktop.E2E/DeepSeekDesktop.E2E.csproj')) {
+        # Drive the assembled package itself through UI Automation; the checks must leave its files untouched.
+        $packageFiles = @(Get-ChildItem $outputDir -Recurse -File | ForEach-Object { $_.FullName.Substring($outputDir.Length) + '|' + $_.Length })
+        $e2eArguments = @('--app', (Join-Path $outputDir 'DeepSeekDesktop.exe'))
+        # The clipboard is only written on CI runners, never on a developer's desktop.
+        if ($env:GITHUB_ACTIONS -eq 'true') { $e2eArguments += '--clipboard' }
+        dotnet run --project tests/DeepSeekDesktop.E2E -c Release -- @e2eArguments
+        if ($LASTEXITCODE -ne 0) { throw 'End-to-end UI checks failed.' }
+        $checkedFiles = @(Get-ChildItem $outputDir -Recurse -File | ForEach-Object { $_.FullName.Substring($outputDir.Length) + '|' + $_.Length })
+        if (Compare-Object $packageFiles $checkedFiles) { throw 'End-to-end UI checks changed the package directory.' }
+    }
     $zipPath = $outputDir + '.zip'
     if (Test-Path $zipPath) { Remove-Item $zipPath }
     Compress-Archive -LiteralPath $outputDir -DestinationPath $zipPath -CompressionLevel Optimal
