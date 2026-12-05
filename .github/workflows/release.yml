@@ -79,7 +79,7 @@ jobs:
           path: |
             dist/*.zip
             dist/*.sha256
-      - name: Publish prerelease
+      - name: Publish release
         if: steps.release-state.outputs.complete != 'true'
         shell: pwsh
         env:
@@ -107,7 +107,7 @@ jobs:
           }
           $release = Get-ExistingRelease
           if (!$release) {
-            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --verify-tag --title "$tag - Windows desktop" --notes-file $notes --prerelease
+            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --verify-tag --title "$tag - Windows desktop" --notes-file $notes
             if ($LASTEXITCODE -eq 0) { return }
             # Another publisher may have created the release, or an asset upload may have failed.
             $release = Get-ExistingRelease

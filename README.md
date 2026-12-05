@@ -4,7 +4,7 @@
   <p>面向 Windows 11 x64 的本地多通道 AI 接口网关，在 <code>127.0.0.1</code> 提供统一的 OpenAI 兼容 API</p>
   <p>
     <a href="https://github.com/Lord-Eve/deepseek-desktop/actions/workflows/windows.yml"><img src="https://github.com/Lord-Eve/deepseek-desktop/actions/workflows/windows.yml/badge.svg" alt="Windows build and checks" /></a>
-    <a href="https://github.com/Lord-Eve/deepseek-desktop/releases"><img src="https://img.shields.io/github/v/release/Lord-Eve/deepseek-desktop?include_prereleases&label=release" alt="Release" /></a>
+    <a href="https://github.com/Lord-Eve/deepseek-desktop/releases"><img src="https://img.shields.io/github/v/release/Lord-Eve/deepseek-desktop?label=release" alt="Release" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2011%20x64-4263EB" alt="Windows 11 x64" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="GPL-3.0" /></a>
   </p>

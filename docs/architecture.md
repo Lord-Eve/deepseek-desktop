@@ -41,6 +41,6 @@ EveProxy 桌面壳层 (WPF / .NET 8 / WPF-UI)
 1. 同步更新 `src/DeepSeekDesktop/DeepSeekDesktop.csproj` 与 `src/DeepSeekDesktop.Updater/DeepSeekDesktop.Updater.csproj` 的 `<Version>`、`CHANGELOG.md` 以及 `docs/releases/v版本.md`。
 2. 合并至 `main`，等待 `Windows build and checks` 工作流通过。
 3. 创建并推送同名版本 tag（如 `v0.7.0`）。
-4. `Release` 工作流重新执行全部检查与自包含打包，上传 `DeepSeekDesktop-{version}-win-x64.zip` 与 `.sha256` 并创建预发布。
+4. `Release` 工作流重新执行全部检查与自包含打包，上传 `DeepSeekDesktop-{version}-win-x64.zip` 与 `.sha256` 并创建正式版 Release。
 
 发布资产附带桌面端源码、锁定的引擎源码归档（`vendor/*-source.tar.gz`）与第三方许可证声明。已发布的 tag 和资产不可覆盖；修复问题时递增版本号。

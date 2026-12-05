@@ -24,7 +24,7 @@ function Get-WorkflowScript([string]$Name) {
 }
 
 $checkScript = Get-WorkflowScript 'Check existing release'
-$publishScript = Get-WorkflowScript 'Publish prerelease'
+$publishScript = Get-WorkflowScript 'Publish release'
 $zipName = 'DeepSeekDesktop-0.4.1-win-x64.zip'
 $hashName = "$zipName.sha256"
 $localBytes = [Text.Encoding]::UTF8.GetBytes('rebuilt ZIP fixture')
