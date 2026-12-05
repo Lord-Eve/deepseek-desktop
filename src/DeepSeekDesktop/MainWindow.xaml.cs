@@ -213,9 +213,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
         GrokModelPanel.Visibility = GrokCredentials.Visibility = grok ? Visibility.Visible : Visibility.Collapsed;
         BuddyModelPanel.Visibility = buddy || deepAi ? Visibility.Visible : Visibility.Collapsed;
-        ModelHintRow.Style = (Style)FindResource(hasModelSelector ? "EpRow" : "EpFirstRow");
+        ModelHintRow.SetResourceReference(FrameworkElement.StyleProperty, hasModelSelector ? "EpRow" : "EpFirstRow");
         ModelHint.FontSize = hasModelSelector ? 11.5 : 12.5;
-        ModelHint.Foreground = ResourceBrush(hasModelSelector ? "EpSecondary" : "EpText");
+        ModelHint.SetResourceReference(TextBlock.ForegroundProperty, hasModelSelector ? "EpSecondary" : "EpText");
         QingyanOptionsPanel.Visibility = QingyanCredentials.Visibility = qingyan ? Visibility.Visible : Visibility.Collapsed;
         BuddyCredentials.Visibility = buddy ? Visibility.Visible : Visibility.Collapsed;
         DeepAiCredentials.Visibility = deepAi ? Visibility.Visible : Visibility.Collapsed;

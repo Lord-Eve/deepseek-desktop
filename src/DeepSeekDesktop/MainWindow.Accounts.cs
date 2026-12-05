@@ -222,18 +222,14 @@ public partial class MainWindow
         catch (Exception ex) { Error(ex); }
     }
 
-    private void RowQueryQuota_Click(object sender, RoutedEventArgs e)
+    private async void RowQueryQuota_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: Account target }) return;
         int idx = FindAccountIndex(target);
         if (idx < 0) return;
         var current = settings.Accounts[idx];
-        suppressAccountSelection = true;
-        try { AccountList.SelectedItem = AccountList.Items.OfType<Account>().FirstOrDefault(a => a.Id == current.Id); }
-        finally { suppressAccountSelection = false; }
-        editing = idx;
-        if (current.Provider == Providers.DeepAi) QueryDeepAiBalance_Click(sender, e);
-        else if (Providers.IsBuddy(current.Provider)) QueryBuddyBalance_Click(sender, e);
+        if (current.Provider == Providers.DeepAi) await QueryDeepAiBalanceAsync(current.Id);
+        else if (Providers.IsBuddy(current.Provider)) await QueryBuddyBalanceAsync(current.Id);
     }
 
     private void SaveAccount_Click(object sender, RoutedEventArgs e)
@@ -329,8 +325,9 @@ public partial class MainWindow
 
     private bool CanStartBuddyOperation() => Providers.IsBuddy(settings.Provider) && CanMutateConfig;
     private bool CanStartDeepAiOperation() => settings.Provider == Providers.DeepAi && CanMutateConfig;
+    private Func<HttpClient>? ProviderHttpFactory { get; set; }
     private string BuddyModelCacheKey() => settings.Provider + ":" + settings.Accounts.FirstOrDefault(a => a.Provider == settings.Provider && a.Enabled)?.Id;
-    private HttpClient CreateProviderHttp() => GatewayHttp.CreateClient(settings.ProxyUrl, TimeSpan.FromSeconds(30));
+    private HttpClient CreateProviderHttp() => ProviderHttpFactory != null ? ProviderHttpFactory() : GatewayHttp.CreateClient(settings.ProxyUrl, TimeSpan.FromSeconds(30));
     private static Task OpenBrowserAsync(Uri url) { Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true }); return Task.CompletedTask; }
 
     private void SaveBuddyTokens(string provider, string id, BuddyTokens tokens)
@@ -342,14 +339,16 @@ public partial class MainWindow
         ApplyRotatedSettings(candidate);
     }
 
-    private Account BuddyQueryAccount(bool selected)
+    private Account BuddyQueryAccount(bool selected, string? explicitId = null)
     {
         var candidate = Clone();
-        var account = selected && editing >= 0 && editing < candidate.Accounts.Count && candidate.Accounts[editing].Provider == settings.Provider
-            ? candidate.Accounts[editing]
-            : candidate.Accounts.SingleOrDefault(a => a.Provider == settings.Provider && a.Enabled);
+        var account = explicitId != null
+            ? candidate.Accounts.FirstOrDefault(a => a.Provider == settings.Provider && a.Id == explicitId)
+            : selected && editing >= 0 && editing < candidate.Accounts.Count && candidate.Accounts[editing].Provider == settings.Provider
+                ? candidate.Accounts[editing]
+                : candidate.Accounts.SingleOrDefault(a => a.Provider == settings.Provider && a.Enabled);
         if (account == null || account.RefreshToken.Length < 16)
-            throw new ArgumentException("请先完成当前通道的浏览器授权，并启用一个账号。");
+            throw new ArgumentException(explicitId != null ? "该账号尚未完成浏览器授权，请先编辑账号并完成登录。" : "请先完成当前通道的浏览器授权，并启用一个账号。");
         return account;
     }
 
@@ -410,14 +409,22 @@ public partial class MainWindow
         finally { buddyOperationCancellation = null; if (!quitting) UpdateState(); }
     }
 
-    private async void QueryBuddyBalance_Click(object sender, RoutedEventArgs e)
+    private async void QueryBuddyBalance_Click(object sender, RoutedEventArgs e) => await QueryBuddyBalanceAsync(null);
+
+    private bool ShouldUpdateEditorStatusFor(string accountId, string? explicitId) =>
+        explicitId == null || AccountEditorCard.Visibility != Visibility.Visible || (editing >= 0 && editing < settings.Accounts.Count && settings.Accounts[editing].Id == accountId);
+
+    private async Task QueryBuddyBalanceAsync(string? explicitId)
     {
         if (!CanStartBuddyOperation()) return;
         Account account;
-        try { account = BuddyQueryAccount(true); } catch (Exception ex) { Error(ex); return; }
+        try { account = BuddyQueryAccount(true, explicitId); } catch (Exception ex) { Error(ex); return; }
         string provider = settings.Provider;
+        bool syncEditorStatus = ShouldUpdateEditorStatusFor(account.Id, explicitId);
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        buddyOperationCancellation = cancellation; UpdateState(); BuddyBalanceStatus.Text = "正在读取所选账号的积分余额…";
+        buddyOperationCancellation = cancellation; UpdateState();
+        if (syncEditorStatus) BuddyBalanceStatus.Text = "正在读取所选账号的积分余额…";
+        else Tell($"正在读取账号「{account.Name}」的积分余额…");
         try
         {
             using var http = CreateProviderHttp();
@@ -427,24 +434,27 @@ public partial class MainWindow
             string summary = $"{balance.Credits:0.####} 积分 · {balance.ActivePackages} 资源包";
             AccountDisplay.SessionQuotas[account.Id] = summary;
             RefreshAccountBadges();
-            BuddyBalanceStatus.Text = $"账号「{account.Name}」：{balance.Credits:0.####} 积分；{balance.ActivePackages} 个有效资源包；查询于 {balance.CheckedAt.ToLocalTime():MM-dd HH:mm}。";
+            if (ShouldUpdateEditorStatusFor(account.Id, explicitId))
+                BuddyBalanceStatus.Text = $"账号「{account.Name}」：{balance.Credits:0.####} 积分；{balance.ActivePackages} 个有效资源包；查询于 {balance.CheckedAt.ToLocalTime():MM-dd HH:mm}。";
             Tell($"积分余额已读取（{summary}），未领取奖励或发送对话。");
         }
-        catch (OperationCanceledException) { if (!quitting) BuddyBalanceStatus.Text = "积分查询已取消或超时，余额未确认。"; }
-        catch (Exception ex) { if (!quitting) { BuddyBalanceStatus.Text = "积分余额读取失败，余额未确认。"; Error(ex); } }
+        catch (OperationCanceledException) { if (!quitting) { if (ShouldUpdateEditorStatusFor(account.Id, explicitId)) BuddyBalanceStatus.Text = "积分查询已取消或超时，余额未确认。"; Tell("积分查询已取消或超时，余额未确认。"); } }
+        catch (Exception ex) { if (!quitting) { if (ShouldUpdateEditorStatusFor(account.Id, explicitId)) BuddyBalanceStatus.Text = "积分余额读取失败，余额未确认。"; Error(ex); } }
         finally { buddyOperationCancellation = null; if (!quitting) UpdateState(); }
     }
 
     private void CancelBuddyLogin_Click(object sender, RoutedEventArgs e) { buddyOperationCancellation?.Cancel(); deepAiOperationCancellation?.Cancel(); }
 
-    private Account DeepAiQueryAccount(bool selected)
+    private Account DeepAiQueryAccount(bool selected, string? explicitId = null)
     {
         var candidate = Clone();
-        var account = selected && editing >= 0 && editing < candidate.Accounts.Count && candidate.Accounts[editing].Provider == Providers.DeepAi
-            ? candidate.Accounts[editing]
-            : candidate.Accounts.SingleOrDefault(a => a.Provider == Providers.DeepAi && a.Enabled);
+        var account = explicitId != null
+            ? candidate.Accounts.FirstOrDefault(a => a.Provider == Providers.DeepAi && a.Id == explicitId)
+            : selected && editing >= 0 && editing < candidate.Accounts.Count && candidate.Accounts[editing].Provider == Providers.DeepAi
+                ? candidate.Accounts[editing]
+                : candidate.Accounts.SingleOrDefault(a => a.Provider == Providers.DeepAi && a.Enabled);
         if (account == null || account.AccessToken.Length < 16)
-            throw new ArgumentException("请先完成 DeepAI Code 浏览器登录或保存有效 Api-Key，并启用一个账号。");
+            throw new ArgumentException(explicitId != null ? "该账号尚未配置有效 Api-Key，请先编辑账号完成登录或填写 Api-Key。" : "请先完成 DeepAI Code 浏览器登录或保存有效 Api-Key，并启用一个账号。");
         return account;
     }
 
@@ -517,13 +527,18 @@ public partial class MainWindow
         finally { deepAiOperationCancellation = null; if (!quitting) UpdateState(); }
     }
 
-    private async void QueryDeepAiBalance_Click(object sender, RoutedEventArgs e)
+    private async void QueryDeepAiBalance_Click(object sender, RoutedEventArgs e) => await QueryDeepAiBalanceAsync(null);
+
+    private async Task QueryDeepAiBalanceAsync(string? explicitId)
     {
         if (!CanStartDeepAiOperation()) return;
         Account account;
-        try { account = DeepAiQueryAccount(true); } catch (Exception ex) { Error(ex); return; }
+        try { account = DeepAiQueryAccount(true, explicitId); } catch (Exception ex) { Error(ex); return; }
+        bool syncEditorStatus = ShouldUpdateEditorStatusFor(account.Id, explicitId);
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        deepAiOperationCancellation = cancellation; UpdateState(); DeepAiBalanceStatus.Text = "正在读取所选账号的 Theos 额度…";
+        deepAiOperationCancellation = cancellation; UpdateState();
+        if (syncEditorStatus) DeepAiBalanceStatus.Text = "正在读取所选账号的 Theos 额度…";
+        else Tell($"正在读取账号「{account.Name}」的 Theos 额度…");
         try
         {
             using var http = CreateProviderHttp();
@@ -535,11 +550,12 @@ public partial class MainWindow
             string summary = $"{balance.Balance:0.####} Theos";
             AccountDisplay.SessionQuotas[account.Id] = summary;
             RefreshAccountBadges();
-            DeepAiBalanceStatus.Text = $"账号「{account.Name}」：余额 {balance.Balance:0.####} Theos（本次发放 {balance.Granted:0.####}）{refreshNote}；查询于 {balance.CheckedAt.ToLocalTime():MM-dd HH:mm}。";
+            if (ShouldUpdateEditorStatusFor(account.Id, explicitId))
+                DeepAiBalanceStatus.Text = $"账号「{account.Name}」：余额 {balance.Balance:0.####} Theos（本次发放 {balance.Granted:0.####}）{refreshNote}；查询于 {balance.CheckedAt.ToLocalTime():MM-dd HH:mm}。";
             Tell($"DeepAI Code 额度已读取（{summary}），未发送模型对话。");
         }
-        catch (OperationCanceledException) { if (!quitting) DeepAiBalanceStatus.Text = "额度查询已取消或超时，余额未确认。"; }
-        catch (Exception ex) { if (!quitting) { DeepAiBalanceStatus.Text = "Theos 额度读取失败，余额未确认。"; Error(ex); } }
+        catch (OperationCanceledException) { if (!quitting) { if (ShouldUpdateEditorStatusFor(account.Id, explicitId)) DeepAiBalanceStatus.Text = "额度查询已取消或超时，余额未确认。"; Tell("额度查询已取消或超时，余额未确认。"); } }
+        catch (Exception ex) { if (!quitting) { if (ShouldUpdateEditorStatusFor(account.Id, explicitId)) DeepAiBalanceStatus.Text = "Theos 额度读取失败，余额未确认。"; Error(ex); } }
         finally { deepAiOperationCancellation = null; if (!quitting) UpdateState(); }
     }
 

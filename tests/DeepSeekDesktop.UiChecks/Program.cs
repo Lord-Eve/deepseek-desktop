@@ -312,6 +312,70 @@ internal static class Program
             }
             finally { SynchronizationContext.SetSynchronizationContext(prevSync); }
         }
+        // ModelHint must preserve live DynamicResource Foreground across theme toggles without LoadSettings().
+        {
+            var hintSettings = new Settings { Provider = Providers.DeepSeek };
+            typeof(MainWindow).GetField("settings", flags)!.SetValue(window, hintSettings);
+            typeof(MainWindow).GetMethod("ApplyCurrentTheme", flags)!.Invoke(window, null);
+            typeof(MainWindow).GetMethod("LoadSettings", flags)!.Invoke(window, null);
+            var modelHint = (TextBlock)window.FindName("ModelHint");
+            Check(((SolidColorBrush)modelHint.Foreground).Color == Color.FromRgb(0x0F, 0x17, 0x2A), "DeepSeek ModelHint must use EpText in light theme.");
+            typeof(MainWindow).GetMethod("ToggleTheme_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+            Check(((SolidColorBrush)modelHint.Foreground).Color == Color.FromRgb(0xF1, 0xF5, 0xF9), "Toggling to dark theme must dynamically update DeepSeek ModelHint foreground without LoadSettings().");
+            typeof(MainWindow).GetMethod("ToggleTheme_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+            Check(((SolidColorBrush)modelHint.Foreground).Color == Color.FromRgb(0x0F, 0x17, 0x2A), "Toggling back to light theme must restore DeepSeek ModelHint foreground.");
+        }
+        // Row quota queries must target the clicked row explicitly and leave an open editor on another account untouched.
+        using (var isolatedRowQueryScope = new TempDataScope())
+        {
+            var buddyA = new Account { Provider = Providers.CodeBuddy, Name = "Buddy A", RefreshToken = "fixture-buddy-refresh-a-0000", AccessToken = "fixture-buddy-access-a", TokenExpiresAt = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(), Enabled = true };
+            var buddyB = new Account { Provider = Providers.CodeBuddy, Name = "Buddy B", RefreshToken = "fixture-buddy-refresh-b-0000", AccessToken = "fixture-buddy-access-b", TokenExpiresAt = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(), Enabled = false };
+            typeof(MainWindow).GetField("settings", flags)!.SetValue(window, new Settings { Provider = Providers.CodeBuddy, Accounts = [buddyA, buddyB] });
+            foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
+            accounts.SelectedIndex = 0;
+            var resolvedBuddy = (Account)typeof(MainWindow).GetMethod("BuddyQueryAccount", flags)!.Invoke(window, new object?[] { true, buddyB.Id })!;
+            Check(resolvedBuddy.Id == buddyB.Id && (int)typeof(MainWindow).GetField("editing", flags)!.GetValue(window)! == 0, "Explicit row Buddy query resolution must target the clicked row while keeping editing on account A.");
+
+            var deepA = new Account { Provider = Providers.DeepAi, Name = "DeepAI A", AccessToken = "fixture-deepai-key-a-00000000", Enabled = true };
+            var deepB = new Account { Provider = Providers.DeepAi, Name = "DeepAI B", AccessToken = "fixture-deepai-key-b-00000000", Enabled = false };
+            typeof(MainWindow).GetField("settings", flags)!.SetValue(window, new Settings { Provider = Providers.DeepAi, Accounts = [deepA, deepB] });
+            foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
+            pages.SelectedIndex = 0;
+            accounts.SelectedIndex = 0;
+            ((TextBox)window.FindName("AccountName")).Text = "DeepAI A Edited";
+            string? queriedApiKey = null;
+            var factoryProp = typeof(MainWindow).GetProperty("ProviderHttpFactory", flags)!;
+            var prevSync = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext());
+            factoryProp.SetValue(window, (Func<System.Net.Http.HttpClient>)(() => new System.Net.Http.HttpClient(new StubJsonHandler(req =>
+            {
+                queriedApiKey = req.Headers.TryGetValues("Api-Key", out var vals) ? string.Join("", vals) : null;
+                return """{"balance":"88.5","granted":"50","refresh_at":"2026-12-06T00:00:00Z"}""";
+            }))));
+            try
+            {
+                typeof(MainWindow).GetMethod("RowQueryQuota_Click", flags)!.Invoke(window, new object[] { new Button { Tag = deepB }, new RoutedEventArgs() });
+                var pumpFrame = new System.Windows.Threading.DispatcherFrame();
+                var pollTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
+                int ticks = 0;
+                pollTimer.Tick += (_, _) => { if (AccountDisplay.SessionQuotas.ContainsKey(deepB.Id) || ++ticks > 100) { pollTimer.Stop(); pumpFrame.Continue = false; } };
+                pollTimer.Start();
+                System.Windows.Threading.Dispatcher.PushFrame(pumpFrame);
+                Check(AccountDisplay.SessionQuotas.ContainsKey(deepB.Id), "Row quota query against stubbed HTTP must succeed.");
+                root.Measure(new Size(1080, 740)); root.Arrange(new Rect(0, 0, 1080, 740)); root.UpdateLayout();
+                Check(queriedApiKey == deepB.AccessToken && Descendants(accounts).OfType<TextBlock>().Any(t => t.Text == "88.5 Theos"), "Clicking 查额度 on row B must query B's credentials and update B's badge.");
+                Check((int)typeof(MainWindow).GetField("editing", flags)!.GetValue(window)! == 0 && accounts.SelectedIndex == 0 && ((TextBox)window.FindName("AccountName")).Text == "DeepAI A Edited" && !((TextBlock)window.FindName("DeepAiBalanceStatus")).Text.Contains("88.5"), "Querying row B must leave an open editor for account A untouched.");
+                typeof(MainWindow).GetMethod("SaveAccount_Click", flags)!.Invoke(window, new object[] { window, new RoutedEventArgs() });
+                var afterSave = ((Settings)typeof(MainWindow).GetField("settings", flags)!.GetValue(window)!).Accounts;
+                Check(afterSave.Count == 2 && afterSave[0].Id == deepA.Id && afterSave[0].Name == "DeepAI A Edited" && afterSave[0].Enabled && afterSave[1].Id == deepB.Id && afterSave[1].Name == "DeepAI B" && !afterSave[1].Enabled, "Saving the open editor after querying another row must update account A rather than overwrite account B.");
+            }
+            finally
+            {
+                factoryProp.SetValue(window, null);
+                AccountDisplay.SessionQuotas.Clear();
+                SynchronizationContext.SetSynchronizationContext(prevSync);
+            }
+        }
         typeof(MainWindow).GetField("settings", flags)!.SetValue(window, fixture);
         foreach (var method in new[] { "LoadSettings", "LoadAccounts", "ResetAccount" }) typeof(MainWindow).GetMethod(method, flags)!.Invoke(window, null);
         int closeAttempts = 0;
@@ -415,6 +479,15 @@ internal static class Program
             foreach (var descendant in Descendants(child)) yield return descendant;
         }
     }
+}
+
+file sealed class StubJsonHandler(Func<System.Net.Http.HttpRequestMessage, string> responder) : System.Net.Http.HttpMessageHandler
+{
+    protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, CancellationToken cancellationToken) =>
+        Task.FromResult(new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new System.Net.Http.StringContent(responder(request), System.Text.Encoding.UTF8, "application/json")
+        });
 }
 
 file sealed class TempDataScope : IDisposable
