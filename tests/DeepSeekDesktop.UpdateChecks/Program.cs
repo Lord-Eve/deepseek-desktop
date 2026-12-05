@@ -26,6 +26,28 @@ void Reject(Action action, string why)
     bool rejected = false; try { action(); } catch (Exception ex) when (ex is IOException or InvalidDataException) { rejected = true; }
     Check(rejected, why);
 }
+// The GitHub repository is named once; release lookup, package download and the releases page derive from it.
+Check(UpdateFeed.Repository == "Lord-Eve/eveproxy-llm-gateway" && UpdateFeed.ReleasesUrl == "https://github.com/" + UpdateFeed.Repository + "/releases", "The releases page must be built from UpdateFeed.Repository.");
+string sources = AppContext.BaseDirectory;
+while (!File.Exists(Path.Combine(sources, "global.json")) || !Directory.Exists(Path.Combine(sources, "src")))
+    sources = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(sources)) ?? throw new DirectoryNotFoundException("UpdateChecks must run from a source checkout.");
+string Source(string relative) => File.ReadAllText(Path.Combine(sources, relative));
+Check(Source("src/DeepSeekDesktop/UpdateChecker.cs").Contains("\"repos/\" + UpdateFeed.Repository + \"/releases?per_page=100\""), "The release lookup must query the repository named by UpdateFeed.Repository.");
+Check(Source("src/DeepSeekDesktop/UpdateService.cs").Contains("\"--repo\", UpdateFeed.Repository,"), "The package download must use the repository named by UpdateFeed.Repository.");
+// Spelled in two parts so that a repository-wide grep for the old name only finds the names kept on purpose.
+const string oldRepository = "deepseek" + "-desktop";
+const string grokIdentifier = "request.Headers.Add(\"x-grok-client-identifier\", \"" + oldRepository + "\");";
+const string repositoryDeclaration = "public const string Repository = \"Lord-Eve/eveproxy-llm-gateway\";";
+foreach (string file in Directory.EnumerateFiles(Path.Combine(sources, "src"), "*", SearchOption.AllDirectories))
+{
+    string relative = Path.GetRelativePath(sources, file).Replace('\\', '/');
+    if (relative.Contains("/bin/") || relative.Contains("/obj/") || relative.EndsWith(".ico") || relative.EndsWith(".png")) continue;
+    foreach (string line in File.ReadLines(file).Select(l => l.Trim()))
+    {
+        Check(!line.Contains(oldRepository, StringComparison.OrdinalIgnoreCase) || (relative == "src/DeepSeekDesktop.Gateway/GrokClient.cs" && line == grokIdentifier), "The old repository name must not remain in " + relative + ": " + line);
+        Check(!line.Contains("Lord-Eve", StringComparison.OrdinalIgnoreCase) || (relative == "src/DeepSeekDesktop.Core/UpdateFeed.cs" && line == repositoryDeclaration), "The repository may only be named by UpdateFeed.Repository, not in " + relative + ": " + line);
+    }
+}
 string root = Path.Combine(Path.GetTempPath(), "DeepSeekDesktop-update-checks-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(root);
 const string package = "DeepSeekDesktop-0.4.0-win-x64";
